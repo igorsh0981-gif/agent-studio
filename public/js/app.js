@@ -4,11 +4,24 @@ import { store, setTheme, setUser, setAgents, subscribe } from './state.js';
 import { Sound } from './sound.js';
 import { swapView, bootSequence, reduced } from './motion.js';
 import { mountLogin, mountSetup, mountInvite } from './views/auth.js';
-import { mountStudio } from './views/studio.js';
+import { mountStudio, forgetLocalFound } from './views/studio.js';
+import { purgeMaskTables } from './masking.js';
 import { mountCabinet } from './views/cabinet.js';
 import { mountProfile } from './views/profile.js';
 import { THEMES } from './themes.js';
-import { toast } from './ui.js';
+import { toast, closeAllModals } from './ui.js';
+import { closeArchive } from './views/archive.js';
+
+// Оверлеи (архив, окна) не должны оставаться поверх экрана входа и перехватывать клики
+function closeOverlays() {
+  closeArchive();
+  closeAllModals();
+}
+// Выход или истечение сессии: реальные значения (таблицы масок) не остаются на общем компьютере
+function forgetSensitive() {
+  purgeMaskTables({ all: true });
+  forgetLocalFound();
+}
 
 const root = document.getElementById('root');
 let current = null; // { name, view }
@@ -16,14 +29,18 @@ let intended = null;
 let booted = false;
 let quietNav = false; // смена экрана под оверлеем «загрузки систем» — без перехода
 
+// Битая %-последовательность в ссылке не должна ронять роутер (пустой экран)
+function dec(s) { try { return decodeURIComponent(s); } catch { return s; } }
+
 function parse(hash) {
   const h = (hash || '').replace(/^#/, '');
-  if (h.startsWith('invite=')) return { name: 'invite', params: { token: decodeURIComponent(h.slice(7)) } };
-  if (h.startsWith('run=')) return { name: 'studio', params: { runId: decodeURIComponent(h.slice(4)) } };
+  if (h.startsWith('invite=')) return { name: 'invite', params: { token: dec(h.slice(7)) } };
+  if (h.startsWith('run=')) return { name: 'studio', params: { runId: dec(h.slice(4)) } };
   if (h.startsWith('cabinet')) return { name: 'cabinet', params: { tab: h.split('/')[1] || 'users' } };
   if (h === 'profile') return { name: 'profile', params: {} };
   if (h === 'login') return { name: 'login', params: {} };
-  if (h === 'setup') return { name: 'setup', params: {} };
+  // #setup=<токен> — ссылка из инструкции по первичной настройке: токен подставляется в форму
+  if (h === 'setup' || h.startsWith('setup=')) return { name: 'setup', params: { token: h.startsWith('setup=') ? dec(h.slice(6)) : '' } };
   return { name: 'studio', params: {} };
 }
 
@@ -60,6 +77,8 @@ const ctx = {
     go(dest, { replace: true });
   },
   loggedOut() {
+    closeOverlays();
+    forgetSensitive();
     setUser(null);
     setCsrf(null);
     toast('Вы вышли из студии.', 'info');
@@ -114,6 +133,8 @@ async function route() {
 setUnauthorizedHandler(() => {
   if (!store.user && current && ['login', 'setup', 'invite'].includes(current.name)) return;
   const was = !!store.user;
+  closeOverlays();
+  forgetSensitive();
   setUser(null);
   setCsrf(null);
   if (was) toast('Сессия завершена — войдите снова.', 'warn');
@@ -137,17 +158,23 @@ function syncSwitcher() {
   }
 }
 
+let themeTarget = null; // тема, на которую запущен ещё не завершённый переход
 document.querySelector('.switcher').addEventListener('click', (e) => {
   const b = e.target.closest('.sw-btn');
   if (b) {
     Sound.init();
     const t = b.dataset.theme;
-    if (t !== store.theme) {
-      const apply = () => setTheme(t);
+    // store.theme меняется в колбэке перехода (асинхронно): сравниваем с темой, на которую переход уже
+    // запущен, иначе быстрый «туда-обратно» теряет последний клик.
+    if (t !== (themeTarget || store.theme)) {
+      themeTarget = t;
+      const apply = () => setTheme(themeTarget || t);
       if (document.startViewTransition && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
         document.documentElement.dataset.vtDir = 'theme';
-        document.startViewTransition(apply);
-      } else apply();
+        const vt = document.startViewTransition(apply);
+        vt.ready.catch(() => {}); // пропущенный переход (быстрое переключение) — не ошибка
+        vt.finished.catch(() => {}).then(() => { if (themeTarget === t) themeTarget = null; });
+      } else { apply(); themeTarget = null; }
       Sound.play('switch');
     }
     return;
@@ -167,6 +194,7 @@ document.querySelectorAll('.sw-btn').forEach((b) => {
 
 // ── Старт ────────────────────────────────────────────────────────────────────
 async function start() {
+  purgeMaskTables(); // просроченные (старше 14 дней) таблицы масок
   document.body.dataset.theme = store.theme;
   syncSwitcher();
   Sound.unlockOnGesture();

@@ -857,6 +857,7 @@ body[data-theme="ironman"] .pf-av{border-radius:0;clip-path:polygon(50% 0,100% 2
 
 /* ── Адаптация ── */
 .scrim{display:none}
+.app.no-drawer-anim .sidebar,.app.no-drawer-anim .rail{transition:none!important}
 @media (max-width:1480px){
   .hbtn.user .lbl{display:none}
   .hbtn.user{padding:4px}

@@ -157,14 +157,21 @@
 
   const maskLib = () => (window.Mask && typeof window.Mask.mask === 'function' && typeof window.Mask.newState === 'function' ? window.Mask : null);
 
+  // Таблица масок хранит реальные значения — не дольше 14 дней (как в веб-версии, public/js/masking.js)
+  const MASK_TTL_MS = 14 * 24 * 3600 * 1000;
   function loadMask(key) {
     try {
       const raw = localStorage.getItem(`mask:${key}`);
-      return raw ? JSON.parse(raw) : null;
+      const st = raw ? JSON.parse(raw) : null;
+      if (st && st.ts && Date.now() - st.ts > MASK_TTL_MS) { localStorage.removeItem(`mask:${key}`); return null; }
+      return st;
     } catch (_) { return null; }
   }
   function saveMask(key, state) {
-    try { localStorage.setItem(`mask:${key}`, JSON.stringify(state)); } catch (_) { /* хранилище недоступно */ }
+    try {
+      if (state && typeof state === 'object' && !state.ts) state.ts = Date.now();
+      localStorage.setItem(`mask:${key}`, JSON.stringify(state));
+    } catch (_) { /* хранилище недоступно */ }
   }
   function removeMask(key) {
     try { localStorage.removeItem(`mask:${key}`); } catch (_) { /* ignore */ }
@@ -956,6 +963,14 @@
       try {
         const data = await api('POST', `/api/runs/${enc(runId)}/approve`, { via: 'telegram', initData: tg.initData });
         if (!R.alive) return;
+        if (data && data.pending === 'telegram_confirm') {
+          // 202: план ещё не утверждён — бот прислал в чат одноразовую кнопку подтверждения
+          if (data.run) R.run = data.run;
+          haptic.note('success');
+          toast(data.message || 'Подтвердите утверждение кнопкой в чате с ботом');
+          schedule();
+          return;
+        }
         if (data && data.run) R.run = data.run;
         S.runs = null;
         haptic.note('success');

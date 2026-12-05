@@ -10,6 +10,11 @@ import { Sound } from '../sound.js';
 
 let openState = null;
 
+/** Закрыть архив, если он открыт (выход, истечение сессии). */
+export function closeArchive() {
+  if (openState && openState.close) openState.close();
+}
+
 export function openArchive({ go }) {
   if (openState) return;
   const prevFocus = document.activeElement;
@@ -30,7 +35,7 @@ export function openArchive({ go }) {
       <div class="arch-detail" id="arch-detail"><div class="arch-empty">← Выберите прогон</div></div>
     </div></div>`);
   document.getElementById('overlays').appendChild(ov);
-  const st = { scope: 'mine', runs: [], q: '', selected: null, detail: null, tab: null, ov, go };
+  const st = { scope: 'mine', runs: [], q: '', selected: null, detail: null, tab: null, ov, go, close };
   openState = st;
   const list = ov.querySelector('#arch-list');
   const detail = ov.querySelector('#arch-detail');

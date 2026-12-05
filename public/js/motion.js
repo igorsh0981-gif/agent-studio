@@ -13,6 +13,9 @@ export async function swapView(update, { dir = 'fwd' } = {}) {
     document.documentElement.dataset.vtDir = dir;
     try {
       const vt = document.startViewTransition(() => update());
+      // Переход пропускается, если следующий начался раньше (быстрая навигация): ready отклоняется
+      // с AbortError — это не ошибка, иначе в консоли «Uncaught (in promise) Transition was skipped».
+      vt.ready.catch(() => {});
       await vt.finished.catch(() => {});
     } catch {
       update();

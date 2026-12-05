@@ -3,6 +3,12 @@ import { html, setHtml } from './util.js';
 import { Sound } from './sound.js';
 
 let modalSeq = 0;
+const openModals = new Set(); // функции close() открытых окон — чтобы закрыть всё при выходе/истечении сессии
+
+/** Закрыть все модальные окна (например, сессия истекла и показывается экран входа). */
+export function closeAllModals() {
+  Array.from(openModals).forEach((close) => close(undefined));
+}
 
 /**
  * Открыть модальное окно.
@@ -25,6 +31,7 @@ export function openModal({ title, cls = '', build, onClose, labelledBy, wide = 
   function close(v) {
     if (closed) return;
     closed = true;
+    openModals.delete(close);
     document.removeEventListener('keydown', onKey, true);
     ov.classList.add('leaving');
     const fin = () => { ov.remove(); if (prevFocus && prevFocus.focus) try { prevFocus.focus(); } catch { /* */ } };
@@ -46,6 +53,7 @@ export function openModal({ title, cls = '', build, onClose, labelledBy, wide = 
   ov.addEventListener('mousedown', (e) => { if (e.target === ov) close(undefined); });
   ov.querySelector('[data-m="close"]').addEventListener('click', () => close(undefined));
   document.addEventListener('keydown', onKey, true);
+  openModals.add(close);
   build && build(body, close, card);
   document.getElementById('overlays').appendChild(ov);
   requestAnimationFrame(() => {

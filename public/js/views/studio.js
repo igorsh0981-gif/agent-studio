@@ -15,7 +15,12 @@ const MODE_LABEL = { auto: 'Авто', manual: 'Выбрать агентов', 
 const DEPTH_LABEL = { quick: 'Быстро', standard: 'Стандарт', full: 'Полный' };
 const VIS_LABEL = { private: 'Только я', team: 'Команда' };
 const SUGGEST = ['P2P перевод карта → карта', 'Блокировка карты', 'История транзакций', 'OTP авторизация', 'Открытие вклада'];
-const foundByRun = new Map(); // runId → { items, summary } — только в памяти
+const foundByRun = new Map(); // runId → { items, summary, userId } — только в памяти
+// Исходные значения видит только тот, кто отправил задачу (другой пользователь в той же вкладке — нет)
+const ownFound = (id) => { const f = foundByRun.get(id); return f && f.userId === store.user?.id ? f : null; };
+/** Забыть исходные значения, показанные при отправке (выход, истечение сессии). */
+export function forgetLocalFound() { foundByRun.clear(); }
+const DRAWER_MQ = ['(max-width:1180px)', '(max-width:900px)'].map((q) => matchMedia(q)); // как в studio.css
 
 const S = {
   focus: 'all',
@@ -70,6 +75,14 @@ export function mountStudio(r, params, c) {
       if (w === 'agents' || w === 'user') { renderAll(); }
     }),
   ];
+  // Смена брейкпоинта (поворот планшета, изменение окна): панели становятся выезжающими и не должны
+  // «проезжать» поверх чата — анимация нужна только при открытии/закрытии пользователем.
+  const onBreakpoint = () => {
+    app.classList.add('no-drawer-anim');
+    requestAnimationFrame(() => requestAnimationFrame(() => app.classList.remove('no-drawer-anim')));
+  };
+  DRAWER_MQ.forEach((mq) => mq.addEventListener('change', onBreakpoint));
+  unsubs.push(() => DRAWER_MQ.forEach((mq) => mq.removeEventListener('change', onBreakpoint)));
   // Выбор агентов по умолчанию для ручного режима
   if (!S.picked.size) agentIds().filter((id) => id !== 'jarvis').forEach((id) => S.picked.add(id));
   renderDock(true);
@@ -111,10 +124,18 @@ async function openRun(id) {
       schedule('top');
       // поток закрыт сервером (например, сессия истекла) — проверим авторизацию: 401 уведёт на экран входа
       if (st === 'closed') import('../api.js').then(({ get }) => get('/api/me').catch(() => {}));
+      // revoked: сервер отозвал поток. Нет сессии → 401 уведёт на вход; сессия есть → пропал доступ к прогону
+      if (st === 'revoked') {
+        import('../api.js').then(({ get }) => get('/api/me')).then(() => {
+          if (S.session !== ses) return;
+          toast('Доступ к прогону закрыт: владелец ограничил видимость или прогон удалён.', 'warn', 7000);
+          ctx.go('#studio');
+        }).catch(() => {});
+      }
     },
     speaking: (agent, on) => setSpeaking(agent, on),
     focusAgent: () => (S.focus === 'all' ? null : S.focus),
-    localFound: foundByRun.get(id) || null,
+    localFound: ownFound(id),
   });
   S.session = ses;
   const chat = root.querySelector('#chat');
@@ -506,7 +527,7 @@ async function send() {
     const res = await post('/api/runs', body);
     const run = res.run;
     commitPending(run.id, r.state);
-    foundByRun.set(run.id, { items: r.found, summary: r.summary });
+    foundByRun.set(run.id, { items: r.found, summary: r.summary, userId: store.user?.id });
     ta.value = '';
     ta.style.height = 'auto';
     setHtml(root.querySelector('#mask-preview'), html``);

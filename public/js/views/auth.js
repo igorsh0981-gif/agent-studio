@@ -1,6 +1,6 @@
 // Экраны: первичная настройка, вход, приглашение, предложение включить passkey.
 import { html, setHtml, fmtDate } from '../util.js';
-import { get, post, loginErrorText, ApiError } from '../api.js';
+import { post, loginErrorText, ApiError } from '../api.js';
 import { passkeyLogin, passkeyRegister, passkeySupported, defaultDeviceName } from '../passkey.js';
 import { T } from '../themes.js';
 import { subscribe } from '../state.js';
@@ -125,6 +125,12 @@ export function mountSetup(root, params, ctx) {
       <button type="submit" class="btn primary wide">Создать администратора</button>
     </form>`);
   const form = card.querySelector('#setup-form');
+  if (params && params.token) {
+    // Токен из ссылки #setup=<токен>: подставляем и убираем из адресной строки и истории
+    form.token.value = params.token;
+    history.replaceState(null, '', '#setup');
+    form.name.focus();
+  }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     const token = form.token.value.trim();
@@ -158,7 +164,8 @@ export function mountInvite(root, params, ctx) {
   (async () => {
     let inv;
     try {
-      inv = await get('/api/invites/' + encodeURIComponent(token), { auth: false });
+      // Токен — в теле запроса, а не в URL (не попадает в журналы прокси и сервера)
+      inv = await post('/api/invites/check', { token }, { auth: false, stepup: false });
     } catch (err) {
       inv = { valid: false, error: err.message };
     }
@@ -200,7 +207,7 @@ export function mountInvite(root, params, ctx) {
       showErr(form, '');
       setBusy(form, true, 'Создаём учётную запись…');
       try {
-        const r = await post('/api/invites/' + encodeURIComponent(token) + '/accept', { name, password: pw }, { auth: false, stepup: false });
+        const r = await post('/api/invites/accept', { token, name, password: pw }, { auth: false, stepup: false });
         await ctx.sessionStarted(r);
         offerPasskey(card, () => ctx.loggedIn(r, { boot: true, already: true }));
       } catch (err) {

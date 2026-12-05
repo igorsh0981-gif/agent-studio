@@ -3,7 +3,7 @@ import { html, raw, setHtml, fmt, fmtTime, fmtUsd, highlightTokens, initials, pl
 import { get, post } from '../api.js';
 import { agentInfo, avatar, T, STEP_STATUS, runStatusLabel } from '../themes.js';
 import { store } from '../state.js';
-import { unmask, loadState, maskText, saveState, tokenRegex } from '../masking.js';
+import { unmask, loadState, maskText, saveState, seedState, tokenRegex } from '../masking.js';
 import { Sound } from '../sound.js';
 import { fx, stagger, reduced } from '../motion.js';
 import { toast, showError, confirmDialog, promptText } from '../ui.js';
@@ -66,6 +66,12 @@ export class RunSession {
       else this.ui.conn('reconnecting');
     };
     EVENT_TYPES.forEach((t) => es.addEventListener(t, (e) => this.onMessage(t, e)));
+    // Сервер закрыл поток: сессия завершена или доступ к прогону отозван — не переподключаемся
+    es.addEventListener('revoked', () => {
+      if (this.closed) return;
+      this.disconnect();
+      this.ui.conn('revoked');
+    });
   }
 
   disconnect() {
@@ -517,6 +523,15 @@ export class RunSession {
       </li>`;
     });
     const excluded = p.excluded || [];
+    // После отклонения план можно пересобрать по отзыву (сервер разрешает replan из rejected) —
+    // уведомление «План отклонён» прямо это предлагает, значит, нужна и кнопка.
+    const canRevise = !active && it === this.latestPlanItem && !it.superseded && this.run.status === 'rejected' && this.canControl();
+    const fbForm = it.fbOpen ? html`<form class="plan-fb" data-plan="${it.id}">
+          <label class="fld"><span class="fld-l">Что изменить в плане</span>
+          <textarea class="inp" rows="3" name="fb" data-plan="${it.id}" placeholder="Например: добавь шаг ревью кода, убери UI-прототип…">${it.fbText || ''}</textarea></label>
+          <p class="fld-h">Отзыв маскируется так же, как задача.</p>
+          <div class="m-actions"><button type="button" class="btn ghost" data-action="plan-fb-cancel" data-plan="${it.id}">Отмена</button>
+          <button type="submit" class="btn primary" ${it.busy ? 'disabled' : ''}>${it.busy === 'replan' ? 'Отправляю…' : 'Отправить JARVIS'}</button></div></form>` : '';
     let state = '';
     if (!active) {
       if (it.superseded) state = 'План заменён новой версией.';
@@ -535,12 +550,11 @@ export class RunSession {
           <button type="button" class="pkg-btn" data-action="plan-change" data-plan="${it.id}" aria-expanded="${it.fbOpen ? 'true' : 'false'}" ${it.busy ? 'disabled' : ''}>Попросить изменить</button>
           <button type="button" class="pkg-btn danger" data-action="plan-reject" data-plan="${it.id}" ${it.busy ? 'disabled' : ''}>Отклонить</button>
         </div>
-        ${it.fbOpen ? html`<form class="plan-fb" data-plan="${it.id}">
-          <label class="fld"><span class="fld-l">Что изменить в плане</span>
-          <textarea class="inp" rows="3" name="fb" data-plan="${it.id}" placeholder="Например: добавь шаг ревью кода, убери UI-прототип…">${it.fbText || ''}</textarea></label>
-          <p class="fld-h">Отзыв маскируется так же, как задача.</p>
-          <div class="m-actions"><button type="button" class="btn ghost" data-action="plan-fb-cancel" data-plan="${it.id}">Отмена</button>
-          <button type="submit" class="btn primary" ${it.busy ? 'disabled' : ''}>${it.busy === 'replan' ? 'Отправляю…' : 'Отправить JARVIS'}</button></div></form>` : ''}`
+        ${fbForm}`
+        : canRevise ? html`<div class="plan-actions">
+          <button type="button" class="pkg-btn" data-action="plan-change" data-plan="${it.id}" aria-expanded="${it.fbOpen ? 'true' : 'false'}" ${it.busy ? 'disabled' : ''}>Попросить изменить</button>
+        </div>
+        ${fbForm}`
         : active && !this.canControl() ? html`<p class="plan-state">Ждёт утверждения владельцем прогона.</p>` : ''}
       ${state ? html`<p class="plan-state">${state}</p>` : ''}
     </div>`;
@@ -592,7 +606,7 @@ export class RunSession {
     if (!it || it.busy) return;
     const fb = String(text || '').trim();
     if (!fb) { toast('Напишите, что изменить в плане.', 'warn'); return; }
-    const st = loadState(this.id);
+    const st = loadState(this.id) || this.seed();
     const m = maskText(fb, st);
     if (!m) { toast('Модуль маскирования не загружен — отправка невозможна. Обновите страницу.', 'error'); return; }
     it.busy = 'replan';
@@ -650,7 +664,7 @@ export class RunSession {
     if (note == null) return;
     let body = {};
     if (note.trim()) {
-      const m = maskText(note.trim(), loadState(this.id));
+      const m = maskText(note.trim(), loadState(this.id) || this.seed());
       if (!m) { toast('Модуль маскирования не загружен — отправка невозможна.', 'error'); return; }
       saveState(this.id, m.state);
       body = { note: m.text };
@@ -663,6 +677,12 @@ export class RunSession {
       if (!this.es || this.es.readyState === EventSource.CLOSED) this.connect();
       this.ui.changed('run');
     } catch (e) { showError(e, 'Не удалось перезапустить шаг'); }
+  }
+
+  /** Своей таблицы масок на устройстве нет — продолжаем нумерацию токенов, уже стоящих в прогоне. */
+  seed() {
+    const plan = this.run?.plan ? JSON.stringify(this.run.plan) : '';
+    return seedState(this.run?.task, plan, ...Array.from(this.steps.values()).map((s) => s.title));
   }
 
   // ── Сводные показатели ─────────────────────────────────────────────────────
