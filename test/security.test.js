@@ -337,3 +337,22 @@ test('N7: прототип верхнего уровня открывается 
   assert.equal(r.statusCode, 200);
   assert.match(r.headers['content-security-policy'], /sandbox allow-scripts allow-forms/);
 });
+
+test('N9: пользователь с passkey не меняет пароль и не отзывает устройства без подтверждения passkey', async () => {
+  const fresh = jar();
+  let r = await fresh.req('POST', '/api/auth/login', { email: 'keyholder@nbu.uz', password: PASS });
+  assert.equal(r.status, 200);
+  r = await fresh.req('POST', '/api/me/password', { current: PASS, next: 'Another-Strong-Pass-77', revokeFactors: true });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.method, 'passkey');
+  assert.equal(db().prepare("SELECT COUNT(*) n FROM credentials WHERE id = 'cred-n1'").get().n, 1);
+});
+
+test('N7: без Sec-Fetch-Dest прототип отдаётся только с меткой фрейма ?embed=1', async () => {
+  const art = db().prepare("SELECT a.id FROM artifacts a JOIN runs r ON r.id = a.run_id WHERE a.kind = 'html' AND r.user_id = ? LIMIT 1").get(memberId);
+  const cookie = Object.entries(admin.cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+  let r = await app.inject({ method: 'GET', url: `/proto/${art.id}`, headers: { cookie } });
+  assert.equal(r.statusCode, 302);
+  r = await app.inject({ method: 'GET', url: `/proto/${art.id}?embed=1`, headers: { cookie } });
+  assert.equal(r.statusCode, 200);
+});

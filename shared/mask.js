@@ -496,7 +496,8 @@
     // опечатка или тестовая карта всё равно не должна уйти открытым текстом
     if (n === 16 && /^(?:8600|5614|6262|9860)/.test(digits)) return 'КАРТА';
     // ровно 4-4-4-4 — так записывают только карты: маскируем и с опечаткой
-    if (n === 16 && multi && j - i === 3 && /^[2-69]/.test(digits)) return 'КАРТА';
+    if (n === 16 && multi && j - i === 3 && /^(?:4|5[1-5]|2[2-7]|62|6011|9860)/.test(digits)
+      && !/^(?:(?:19|20)\d\d){4}$/.test(digits) && !/^(?:\d\d00){4}$/.test(digits)) return 'КАРТА';
     return luhn(digits) ? 'КАРТА' : null;
   }
 
@@ -552,7 +553,7 @@
         var best = -1;
         var type = null;
         // после точки идёт дробная часть («0.8600…»), а не начало номера
-        if (i > 0 && text.slice(groups[i - 1].e, groups[i].s) === '.') { i++; continue; }
+        if (i > 0 && i === k - 1 && text.slice(groups[i - 1].e, groups[i].s) === '.') { i++; continue; }
         for (var c = cands.length - 1; c >= 0; c--) { // самый длинный вариант — первым
           // точки как разделитель допускаем только в записи 4.4.4.4 (иначе это дроби, даты, версии)
           var dotted = false;
@@ -579,7 +580,9 @@
   // Ключевые слова ищем отдельно, а серию и номер — только в коротком окне после них:
   // так нет квадратичного перебора на длинных повторах («паспортпаспорт…»).
   var PASSPORT_KW_HEAD = /паспорт|серия|passport|pasport|документ|id[ \-]?карт|id[ \-]?card/gi;
-  var PASSPORT_NEAR_RE = /([A-Za-zА-Яа-яЁё]{2})([ \u00A0\-]{0,2}(?:№|N|No\.?|номер)?[ \u00A0]{0,2})(\d{7})(?!\d)/gi;
+  var PASSPORT_NEAR_RE = /([A-Za-zА-Яа-яЁё]{2})([ \u00A0\-,]{0,3}(?:№|N|No\.?|номер)?[ \u00A0]{0,2})(\d{7})(?!\d)/gi;
+  // «на 1234567 сум», «по 1234567» — предлоги, а не серия
+  var PASSPORT_NOT_SERIES = { на: 1, по: 1, до: 1, за: 1, от: 1, из: 1, во: 1, со: 1, не: 1, но: 1, да: 1, же: 1, ли: 1, бы: 1, то: 1, ко: 1, об: 1 };
   var PASSPORT_WINDOW = 40;
   var PASSPORT_STOP = { ID: 1, OK: 1, PR: 1, MR: 1, QA: 1, UI: 1, UX: 1, VS: 1, HR: 1, IT: 1, PM: 1, DB: 1, OS: 1, NO: 1 };
 
@@ -599,6 +602,7 @@
         if (win.slice(0, nm.index).indexOf('\n') >= 0) break;
         var before = nm.index > 0 ? win.charAt(nm.index - 1) : '';
         if (before && RE_LETTER.test(before)) { PASSPORT_NEAR_RE.lastIndex = nm.index + 1; continue; } // середина слова
+        if (hasOwn(PASSPORT_NOT_SERIES, nm[1].toLowerCase()) && !/№|N|номер/.test(nm[2])) { PASSPORT_NEAR_RE.lastIndex = nm.index + 1; continue; }
         var after = s.charAt(from + nm.index + nm[0].length);
         if (after && RE_ALNUM.test(after)) { PASSPORT_NEAR_RE.lastIndex = nm.index + 1; continue; }
         var start = from + nm.index;
@@ -646,9 +650,10 @@
     '(\\(?\\d[\\d \\u00A0\\u2009\\u202F\\-()]{7,18}\\d)', 'gi');
   var CURRENCY_AFTER_RE = /^[ \t\u00A0\u2009\u202F]*(?:сум|сўм|so[ʻʼ'‘’`]?m|sum(?![a-z])|uzs|руб|rub|usd|eur|\$|€|%|тийин|тыйин|тыс|млн|млрд)/i;
   var CURRENCY_BEFORE_RE = /(?:\$|€|сумм[аеуы]|amount|итого|баланс)[ \t\u00A0:]*$/i;
-  // 9 цифр без «+998/998/8» после этих слов — суммы, лимиты и идентификаторы, а не телефон
-  var NOT_PHONE_BEFORE_RE = /(?:лимит|limit|(?:^|[^a-z])id|order|заказ|код|code|сумм|amount|итог|total|баланс|balance|сч[её]т|account|договор|invoice|txn|ref|ид|№|#)[^\n\d]{0,12}$/i;
-  var JSON_VALUE_BEFORE_RE = /["'][ \t]*[:=][ \t]*["']?$|=[ \t]*$/;
+  // 9 цифр без «+998/998/8»: признаки телефона рядом — маскируем всегда;
+  // иначе после слов «лимит», «сумма», «id», «заказ»… (или такого же ключа JSON / key=value) — это не телефон
+  var PHONE_HINT_RE = /(?:тел|phone|msisdn|mobile|моб|номер|contact|контакт|звон|sms|смс|whatsapp|telegram|телеграм)/i;
+  var NOT_PHONE_BEFORE_RE = /(?:^|[^a-zа-яё])(?:лимит\S*|limit\S*|id|ид|order\S*|заказ\S*|код|code|сумм\S*|amount|итог\S*|total|баланс\S*|balance|сч[её]т\S*|account\S*|invoice\S*|txn|ref|price|цена|стоимост\S*)[^\n\d\wа-яё]{0,6}["']?[ \t]*[:=]?[ \t]*["']?$/i;
 
   // любой международный: +<код> …, 10–15 цифр
   var PHONE_INTL_RE = /\+\d+(?:(?:[ \u00A0\u2009\u202F\-]|[ \u00A0\u2009\u202F\-]?\(|\)[ \u00A0\u2009\u202F\-]?)\d+)*/g;
@@ -709,8 +714,8 @@
       if (RE_SEP_CH.test(ch(str, m.index - 1)) && RE_DIGIT.test(ch(str, m.index - 2))) return null; // хвост группы цифр
       if (RE_SEP_CH.test(ch(str, end)) && RE_DIGIT.test(ch(str, end + 1))) return null;
       if (CURRENCY_AFTER_RE.test(str.slice(end, end + 12))) return null; // «901234567 сум»
-      var before = str.slice(Math.max(0, m.index - 24), m.index);
-      if (CURRENCY_BEFORE_RE.test(before) || NOT_PHONE_BEFORE_RE.test(before) || JSON_VALUE_BEFORE_RE.test(before)) return null;
+      var before = str.slice(Math.max(0, m.index - 40), m.index);
+      if (!PHONE_HINT_RE.test(before) && (CURRENCY_BEFORE_RE.test(before) || NOT_PHONE_BEFORE_RE.test(before.slice(-24)))) return null;
       return ctx.put('ТЕЛЕФОН', m[0]);
     });
     return s;
@@ -779,8 +784,16 @@
   // слова, похожие на фамилию по окончанию, но не фамилии
   var NAME_STOP = {};
   ('login admin plugin domain origin margin main chain join coin kotlin linkedin bitcoin signin checkin cabin berlin begin within latin ' +
-    'магазин бензин керосин банк сервис отдел группа bank service panel card lock mobile app pay online api group team portal').split(' ')
+    'магазин бензин керосин банк банка сервис отдел группа bank service panel card lock mobile app pay online api group team portal ' +
+    // частые существительные экранов и документов, города: «История переводов», «Город Саратов» — не ФИО
+    'история лимиты лимит реестр город область район улица проспект станция список справка выписка сумма журнал раздел экран модуль ' +
+    'услуги тарифы курсы оплата перевод переводы платежи платёж платеж вклады кредиты депозиты карты счета операции детали настройки ' +
+    'архив статистика анализ сводка отчет отчёт перечень остаток остатки баланс комиссия комиссии продукты продукт заявки заявка ' +
+    'chess club city street avenue project system systems services solutions tech labs studio').split(' ')
     .forEach(function (w) { NAME_STOP[w] = true; });
+  // короткие корейские фамилии (Ким, Ли, Пак, Цой…) — как фамилии с явным окончанием
+  var KOREAN_SURNAMES = {};
+  'ким ли пак цой тен хан шин хегай когай огай лим kim li lee pak park choi tsoy ten han shin'.split(' ').forEach(function (w) { KOREAN_SURNAMES[w] = true; });
   var CASE_ENDS = ['ою', 'ею', 'ом', 'ем', 'ой', 'ей', 'а', 'у', 'е', 'ы', 'и', 'ю', 'я'];
   function nameKey(w) { return w.toLowerCase().replace(/ё/g, 'е').replace(/[ʻʼ'‘’`]/g, ''); }
   function isFirstName(k) {
@@ -797,6 +810,7 @@
     if (/\.$/.test(tok)) return /^[^.]+\.[ \t\u00A0\u2009\u202F]?[^.]+\.$/.test(tok) ? 'INIT2' : 'INIT';
     var k = nameKey(tok);
     if (hasOwn(NAME_STOP, k)) return 'OTHER';
+    if (hasOwn(KOREAN_SURNAMES, k) && tok.charAt(1) && tok.charAt(1) === tok.charAt(1).toLowerCase()) return 'SUR!';
     if (k.length >= 6 && PATRONYMIC_END.test(k)) return 'PAT';
     if (isFirstName(k) || (k.length >= 6 && GIVEN_UZ_END.test(k))) return 'FIRST';
     if (k.length >= 4 && SURNAME_END.test(k)) return k.length >= 5 && STRONG_SURNAME_END.test(k) ? 'SUR!' : 'SUR';
@@ -844,6 +858,7 @@
         var o = nb[r];
         if (!o || o.kind !== 'OTHER' || o.t.length < 3 || /\./.test(o.t)) continue;
         if (o.t === o.t.toUpperCase() && o.t.length <= 5) continue; // аббревиатуры: ООО, НБУ, API
+        if (/[ыи]$/.test(nameKey(o.t)) && !IS_LATIN_RE.test(o.t)) continue; // множественное число: «Лимиты», «Платежи»
         if (IS_LATIN_RE.test(o.t) !== IS_LATIN_RE.test(out[q].t)) continue;
         if (hasOwn(NAME_STOP, nameKey(o.t))) continue;
         o.kind = 'GIVEN';

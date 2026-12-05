@@ -249,7 +249,7 @@ test('прототип отдаётся только в песочнице CSP',
   const done = await waitFor(async () => { const x = await member.req('GET', `/api/runs/${id}`); return x.json.run.status === 'done' && x.json; });
   const html = done.artifacts.find((a) => a.kind === 'html');
   assert.ok(html);
-  const r = await member.req('GET', `/proto/${html.id}`);
+  const r = await member.req('GET', `/proto/${html.id}?embed=1`);
   assert.equal(r.status, 200);
   assert.match(r.headers['content-security-policy'], /^sandbox allow-scripts allow-forms/);
   const anon = await jar().req('GET', `/proto/${html.id}`);

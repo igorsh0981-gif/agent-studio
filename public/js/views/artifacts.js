@@ -24,7 +24,7 @@ export function renderArtifactBody(a, runId) {
   if (a.kind === 'html') {
     return html`<div class="proto-wrap">
       <p class="fld-h">Прототип исполняется изолированно (sandbox, без доступа к студии); данные в нём показаны в замаскированном виде.</p>
-      <div class="proto-frame"><iframe src="/proto/${encodeURIComponent(a.id)}" sandbox="allow-scripts allow-forms" title="${a.name}" loading="lazy" referrerpolicy="no-referrer"></iframe></div></div>`;
+      <div class="proto-frame"><iframe src="/proto/${encodeURIComponent(a.id)}?embed=1" sandbox="allow-scripts allow-forms" title="${a.name}" loading="lazy" referrerpolicy="no-referrer"></iframe></div></div>`;
   }
   const text = unmask(a.content || '', runId);
   if (a.kind === 'md') {

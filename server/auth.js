@@ -524,6 +524,14 @@ function createAuth({ db, log, audit, onRevoke = () => {}, onSecurityEvent = () 
 
     app.post('/api/me/password', { preHandler: requireUser, config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (request, reply) => {
       const { current, next, revokeFactors } = request.body || {};
+      // У кого есть passkey, тот меняет пароль (и тем более отзывает устройства) только после
+      // подтверждения passkey: иначе знание одного пароля позволило бы снять второй фактор.
+      if (q.credsByUser.all(request.user.id).length) {
+        const until = request.session.stepup_until;
+        if (!(until && Date.parse(until) > Date.now())) {
+          return reply.code(403).send({ error: { code: 'stepup_required', message: 'Подтвердите смену пароля биометрией', method: 'passkey' } });
+        }
+      }
       if (!reserveSessionAttempt(request.sessionHash)) {
         q.deleteSession.run(request.sessionHash);
         onRevoke();

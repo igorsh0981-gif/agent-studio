@@ -178,7 +178,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
   app.get('/proto/:id/view', { preHandler: requireUser }, async (request, reply) => {
     const a = artifactForUser(request.user, request.params.id);
     if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
-    const src = `/proto/${encodeURIComponent(a.id)}`;
+    const src = `/proto/${encodeURIComponent(a.id)}?embed=1`;
     const title = String(a.name || 'Прототип').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
     reply.header('Cache-Control', 'no-store');
     return reply.type('text/html; charset=utf-8').send(`<!doctype html><html lang="ru"><head><meta charset="utf-8">
@@ -190,8 +190,11 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
   app.get('/proto/:id', { preHandler: requireUser }, async (request, reply) => {
     const a = artifactForUser(request.user, request.params.id);
     if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
+    // Сам прототип — только во фрейме: Sec-Fetch-Dest: iframe, а у старых браузеров без этого
+    // заголовка — по метке ?embed=1, которую ставит студия во фрейме. Всё остальное — в обёртку.
     const dest = request.headers['sec-fetch-dest'];
-    if (dest === 'document') return reply.redirect(`/proto/${encodeURIComponent(a.id)}/view`, 302);
+    const framed = dest === 'iframe' || (dest === undefined && request.query && request.query.embed === '1');
+    if (!framed) return reply.redirect(`/proto/${encodeURIComponent(a.id)}/view`, 302);
     // form-action 'none' и base-uri 'none': прототип (код от модели) не может отправить данные формой
     reply.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'");
     reply.header('X-Frame-Options', 'SAMEORIGIN');

@@ -86,7 +86,7 @@ test.describe('Безопасность', () => {
 
   test('HTML-прототип /proto/<id>: CSP sandbox без allow-same-origin, только своё встраивание', async () => {
     const proto = doneRun.artifacts.find((a) => a.kind === 'html');
-    const r = await admin.ctx.get(`/proto/${proto.id}`);
+    const r = await admin.ctx.get(`/proto/${proto.id}?embed=1`);
     expect(r.status()).toBe(200);
     expect(r.headers()['content-type']).toContain('text/html');
     const csp = r.headers()['content-security-policy'];
