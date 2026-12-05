@@ -70,6 +70,7 @@ async function buildApp(opts = {}) {
     contentSecurityPolicy: false,
     crossOriginEmbedderPolicy: false,
     crossOriginResourcePolicy: { policy: 'same-origin' },
+    originAgentCluster: false,
     hsts: config.isProd ? { maxAge: 31536000 } : false,
   });
 
@@ -136,13 +137,14 @@ async function buildApp(opts = {}) {
     app.addHook('onReady', async () => { if (telegram.init && opts.telegramInit !== false) telegram.init(ctx).catch((e) => log.warn({ err: e.message }, 'telegram init failed')); });
   }
 
+  app.addHook('onClose', async () => events.closeAll());
   app.decorate('studio', { db, orch, events, auth, skills, importLegacy });
   return app;
 }
 
 async function start() {
   const app = await buildApp();
-  const { db, orch, auth, importLegacy } = app.studio;
+  const { db, orch, auth, importLegacy, events } = app.studio;
   importLegacy();
   orch.resumeAll();
   setInterval(() => { try { auth.cleanup(); } catch (e) { app.log.warn({ err: e.message }, 'cleanup failed'); } }, 15 * 60_000).unref();
@@ -154,7 +156,9 @@ async function start() {
   if (!config.anthropic.apiKey) app.log.warn('ANTHROPIC_API_KEY не задан');
   const shutdown = async (sig) => {
     app.log.info({ sig }, 'shutting down');
-    try { await app.close(); db.close(); } finally { process.exit(0); }
+    events.closeAll();
+    const force = setTimeout(() => process.exit(0), 8000);
+    try { await app.close(); db.close(); } finally { clearTimeout(force); process.exit(0); }
   };
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
