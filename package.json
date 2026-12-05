@@ -7,7 +7,7 @@
   "scripts": {
     "start": "node server/index.js",
     "dev": "node --watch server/index.js",
-    "test": "node --test test/",
+    "test": "node --test test/*.test.js",
     "test:e2e": "playwright test",
     "mock:llm": "node scripts/mock-anthropic.js",
     "skills:pack": "node scripts/pack-skills.js"
