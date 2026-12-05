@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <defs>
+    <radialGradient id="bg" cx="50%" cy="42%" r="70%">
+      <stop offset="0" stop-color="#16202c"/><stop offset="1" stop-color="#07090d"/>
+    </radialGradient>
+    <radialGradient id="core" cx="50%" cy="45%" r="60%">
+      <stop offset="0" stop-color="#ffe2a3"/><stop offset=".45" stop-color="#f5a524"/><stop offset="1" stop-color="#b8650a"/>
+    </radialGradient>
+    <filter id="glow" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="10" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+  </defs>
+  <rect width="512" height="512" fill="url(#bg)"/>
+  <!-- тонкая сетка HUD -->
+  <g stroke="#3fd1e8" stroke-opacity=".07" stroke-width="1">
+    <path d="M0 128H512M0 256H512M0 384H512M128 0V512M256 0V512M384 0V512"/>
+  </g>
+  <!-- орбита -->
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#3fd1e8" stroke-opacity=".35" stroke-width="3"/>
+  <circle cx="256" cy="256" r="150" fill="none" stroke="#3fd1e8" stroke-width="3" stroke-dasharray="60 175.6" stroke-linecap="round" transform="rotate(-20 256 256)" filter="url(#soft)"/>
+  <!-- связи ядра с агентами -->
+  <g stroke="#f5a524" stroke-opacity=".55" stroke-width="5">
+    <path d="M256 256L256 106M256 256L362 150M256 256L406 256M256 256L362 362M256 256L256 406M256 256L150 362M256 256L106 256M256 256L150 150"/>
+  </g>
+  <!-- 8 агентов -->
+  <g fill="#0c141c" stroke="#3fd1e8" stroke-width="7" filter="url(#soft)">
+    <circle cx="256" cy="106" r="20"/><circle cx="362" cy="150" r="20"/><circle cx="406" cy="256" r="20"/><circle cx="362" cy="362" r="20"/>
+    <circle cx="256" cy="406" r="20"/><circle cx="150" cy="362" r="20"/><circle cx="106" cy="256" r="20"/><circle cx="150" cy="150" r="20"/>
+  </g>
+  <g fill="#3fd1e8"><circle cx="256" cy="106" r="7"/><circle cx="362" cy="150" r="7"/><circle cx="406" cy="256" r="7"/><circle cx="362" cy="362" r="7"/><circle cx="256" cy="406" r="7"/><circle cx="150" cy="362" r="7"/><circle cx="106" cy="256" r="7"/><circle cx="150" cy="150" r="7"/></g>
+  <!-- ядро-оркестратор: шестигранник -->
+  <polygon points="256,196 308,226 308,286 256,316 204,286 204,226" fill="url(#core)" filter="url(#glow)"/>
+  <polygon points="256,222 285,239 285,273 256,290 227,273 227,239" fill="none" stroke="#07090d" stroke-opacity=".55" stroke-width="5"/>
+  <circle cx="256" cy="256" r="9" fill="#07090d" fill-opacity=".7"/>
+</svg>

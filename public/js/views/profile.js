@@ -5,10 +5,11 @@ import { store, setUser } from '../state.js';
 import { passkeyRegister, passkeySupported, defaultDeviceName } from '../passkey.js';
 import { toast, showError, confirmDialog } from '../ui.js';
 import { Sound } from '../sound.js';
+import { installState, promptInstall, onPwaChange } from '../pwa.js';
 
 const ROLE_LABEL = { admin: 'Администратор', member: 'Участник', viewer: 'Наблюдатель' };
 
-let root, ctx, alive, data = null, link = null, linkTimer = 0;
+let root, ctx, alive, data = null, link = null, linkTimer = 0, offPwa = null;
 
 export function mountProfile(r, params, c) {
   root = r;
@@ -26,7 +27,8 @@ export function mountProfile(r, params, c) {
   page.addEventListener('click', onClick);
   page.addEventListener('submit', onSubmit);
   load();
-  return { unmount() { alive = false; clearInterval(linkTimer); root = null; } };
+  offPwa = onPwaChange(() => { if (alive && data) render(); });
+  return { unmount() { alive = false; clearInterval(linkTimer); if (offPwa) offPwa(); root = null; } };
 }
 
 async function load() {
@@ -93,6 +95,11 @@ function render() {
     </div>
 
     <div class="card">
+      <div class="card-h"><h2>Приложение на телефоне</h2>${installState() === 'installed' ? html`<span class="pill active">установлено</span>` : ''}</div>
+      ${installBlock()}
+    </div>
+
+    <div class="card">
       <div class="card-h"><h2>Telegram</h2>${u.telegramLinked ? html`<span class="pill active">привязан</span>` : html`<span class="pill">не привязан</span>`}</div>
       <p class="muted">${store.telegramBot ? html`Бот @${store.telegramBot} присылает уведомления о готовых планах и позволяет утверждать их в Mini App.` : 'Уведомления о планах и утверждение в Mini App.'}</p>
       ${u.telegramLinked
@@ -101,6 +108,19 @@ function render() {
     </div>
   </div>`);
   if (link) tickLink();
+}
+
+function installBlock() {
+  const st = installState();
+  if (st === 'installed') return html`<p class="muted">Студия уже открыта как приложение.</p>`;
+  if (st === 'prompt') {
+    return html`<p class="muted">Иконка студии появится на главном экране, студия будет открываться отдельным окном.</p>
+      <div class="m-actions left"><button type="button" class="btn primary" data-action="pwa-install">Установить как приложение</button></div>`;
+  }
+  if (st === 'ios') {
+    return html`<p class="muted">В Safari нажмите «Поделиться» <span aria-hidden="true">⎋</span> → «На экран «Домой»» → «Добавить». Иконка студии появится на главном экране.</p>`;
+  }
+  return html`<p class="muted">Откройте меню браузера и выберите «Установить приложение» или «Добавить на главный экран».</p>`;
 }
 
 function linkBlock() {
@@ -131,6 +151,7 @@ async function onClick(e) {
   const a = b.dataset.action;
   try {
     if (a === 'back') ctx.go('#studio');
+    else if (a === 'pwa-install') { if (await promptInstall()) toast('Готово: студия установлена на устройство.', 'ok'); render(); }
     else if (a === 'reload') load();
     else if (a === 'logout') { await post('/api/auth/logout', {}); ctx.loggedOut(); }
     else if (a === 'logout-all') {

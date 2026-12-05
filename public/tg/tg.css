@@ -89,6 +89,11 @@ a { color: var(--link); }
 .appbar__text { display: flex; flex-direction: column; min-width: 0; flex: 1 1 auto; }
 .appbar__title { font-size: 17px; font-weight: 700; }
 .appbar__sub { font-size: 12px; color: var(--hint); }
+.appbar__btn {
+  flex: 0 0 auto; width: 44px; height: 44px; border-radius: 12px; border: 1px solid var(--sep);
+  background: var(--card); color: var(--text, inherit); display: flex; align-items: center; justify-content: center; cursor: pointer;
+}
+.appbar__btn:active { transform: scale(0.96); }
 
 .section-title { font-size: 13px; font-weight: 600; color: var(--section-title); margin-top: 4px; }
 

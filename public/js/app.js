@@ -11,6 +11,7 @@ import { mountProfile } from './views/profile.js';
 import { THEMES } from './themes.js';
 import { toast, closeAllModals } from './ui.js';
 import { closeArchive } from './views/archive.js';
+import { initPwa } from './pwa.js';
 
 // Оверлеи (архив, окна) не должны оставаться поверх экрана входа и перехватывать клики
 function closeOverlays() {
@@ -240,4 +241,5 @@ document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible' && store.user) refreshCsrf();
 });
 
+initPwa();
 start();

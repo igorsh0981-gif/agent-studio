@@ -436,12 +436,14 @@
     if (run && art) return { name: 'artifact', runId: run, artId: art };
     if (run) return { name: 'run', runId: run, files: p.has('files') };
     if (p.has('new')) return { name: 'new' };
+    if (p.has('settings')) return { name: 'settings' };
     return { name: 'tasks' };
   }
   function routeHash(r) {
     if (r.name === 'artifact') return `run=${enc(r.runId)}&art=${enc(r.artId)}`;
     if (r.name === 'run') return `run=${enc(r.runId)}${r.files ? '&files' : ''}`;
     if (r.name === 'new') return 'new';
+    if (r.name === 'settings') return 'settings';
     return 'tasks';
   }
 
@@ -471,6 +473,7 @@
     if (r.name === 'new') screen = screenNew();
     else if (r.name === 'run') screen = screenRun(r);
     else if (r.name === 'artifact') screen = screenArtifact(r);
+    else if (r.name === 'settings') screen = screenSettings();
     else screen = screenTasks();
     mount(screen, dir);
   }
@@ -591,7 +594,9 @@
         h('span', { class: 'appbar__mark', 'aria-hidden': 'true' }, '▦'),
         h('span', { class: 'appbar__text' },
           h('h1', { class: 'appbar__title' }, 'Agent Studio'),
-          h('span', { class: 'appbar__sub' }, S.user ? S.user.name : ''))),
+          h('span', { class: 'appbar__sub' }, S.user ? S.user.name : '')),
+        h('button', { type: 'button', class: 'appbar__btn', 'aria-label': 'Настройки', on: { click: () => { haptic.tap(); go('settings'); } } },
+          gearIcon())),
       list);
     if (canCreate) setMain({ text: 'Новая задача', onClick: () => { haptic.tap('medium'); go('new'); } });
 
@@ -618,6 +623,72 @@
     document.addEventListener('visibilitychange', onVisible);
     onLeave(() => { alive = false; clearInterval(timer); document.removeEventListener('visibilitychange', onVisible); });
     return s;
+  }
+
+  // ───────────────────────── экран: настройки ─────────────────────────
+
+  function gearIcon() {
+    const NS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(NS, 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.setAttribute('width', '22');
+    svg.setAttribute('height', '22');
+    svg.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS(NS, 'path');
+    path.setAttribute('d', 'M12 8.6a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8Zm8.2 4.6-1.9-.6.1-1.2-.1-1.2 1.9-.6-1.6-3.3-1.8.9a6.6 6.6 0 0 0-2-1.2L14.4 3h-3.6l-.4 1.9a6.6 6.6 0 0 0-2 1.2l-1.8-.9L5 8.5l1.9.6-.1 1.2.1 1.2-1.9.6 1.6 3.3 1.8-.9a6.6 6.6 0 0 0 2 1.2l.4 1.9h3.6l.4-1.9a6.6 6.6 0 0 0 2-1.2l1.8.9Z');
+    path.setAttribute('fill', 'none');
+    path.setAttribute('stroke', 'currentColor');
+    path.setAttribute('stroke-width', '1.6');
+    path.setAttribute('stroke-linejoin', 'round');
+    svg.append(path);
+    return svg;
+  }
+
+  // «Добавить на главный экран» — Telegram сам создаёт ярлык Mini App (Bot API 8.0+).
+  function homeScreenPanel() {
+    const status = h('p', { class: 'muted' }, '');
+    const btn = h('button', { type: 'button', class: 'btn btn--primary btn--block' }, 'Добавить на главный экран');
+    const panel = h('div', { class: 'panel' },
+      h('span', { class: 'panel__title' }, 'Иконка на телефоне'),
+      h('span', null, 'Студия откроется с рабочего стола в одно касание, как обычное приложение.'),
+      btn, status);
+    const supported = !!(tg && typeof tg.addToHomeScreen === 'function' && ver('8.0'));
+    const setState = (st) => {
+      if (st === 'added') {
+        btn.disabled = true;
+        btn.textContent = 'Уже на главном экране';
+        status.textContent = '';
+      } else if (st === 'unsupported') {
+        btn.disabled = true;
+        status.textContent = 'Это приложение Telegram не умеет добавлять иконки на экран. Обновите Telegram или используйте его на телефоне.';
+      } else {
+        btn.disabled = false;
+        btn.textContent = 'Добавить на главный экран';
+      }
+    };
+    if (!supported) { setState('unsupported'); return panel; }
+    try { tg.checkHomeScreenStatus((st) => setState(st)); } catch (_) { /* статус неизвестен — кнопка активна */ }
+    btn.addEventListener('click', () => {
+      haptic.tap('medium');
+      try { tg.addToHomeScreen(); } catch (_) { toast('Не получилось открыть окно добавления', 'error'); }
+    });
+    const onAdded = () => { haptic.note('success'); setState('added'); toast('Готово: иконка студии на главном экране', 'ok'); };
+    try { tg.onEvent('homeScreenAdded', onAdded); onLeave(() => { try { tg.offEvent('homeScreenAdded', onAdded); } catch (_) { /* ignore */ } }); } catch (_) { /* ignore */ }
+    return panel;
+  }
+
+  function screenSettings() {
+    setBack(() => go('tasks', 'back'));
+    const u = S.user || {};
+    const ROLE = { admin: 'администратор', member: 'участник', viewer: 'наблюдатель' };
+    return h('section', null,
+      backLink('Задачи', () => go('tasks', 'back')),
+      h('h1', { class: 'appbar__title' }, 'Настройки'),
+      homeScreenPanel(),
+      h('div', { class: 'panel' },
+        h('span', { class: 'panel__title' }, 'Учётная запись'),
+        h('span', null, `${u.name || ''}${u.role ? ` · ${ROLE[u.role] || u.role}` : ''}`),
+        h('span', { class: 'muted' }, 'Пароль, Face ID и привязка Telegram настраиваются в веб-версии студии, в профиле.')));
   }
 
   // ───────────────────────── экран: новая задача ─────────────────────────
