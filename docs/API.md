@@ -7,6 +7,7 @@
 - Сессия — cookie `sid` (httpOnly, SameSite=Strict, Secure в production). Клиент её не читает.
 - Любой не-GET запрос к `/api/**` от залогиненного пользователя несёт заголовок `X-CSRF-Token: <csrf>`. `csrf` приходит в ответах `GET /api/auth/state`, `POST /api/auth/login`, `.../verify`, `POST /api/setup`, `POST /api/invites/:token/accept`, `POST /api/tg/auth`.
 - Ошибки: HTTP 4xx/5xx и тело `{ "error": { "code": "<код>", "message": "<текст по-русски для пользователя>" } }`. Коды: `unauthorized`, `forbidden`, `csrf`, `not_found`, `validation`, `rate_limited`, `locked`, `stepup_required`, `budget_exceeded`, `conflict`, `setup_done`, `internal`.
+- Окно подтверждения: сразу после входа (пароль, passkey, первичная настройка, принятие приглашения) действия со step-up 5 минут проходят без повторного подтверждения; подтверждение паролем или passkey тоже открывает окно на 5 минут. Сессии Telegram такого окна не получают.
 - `stepup_required` (HTTP 403) означает: нужно свежее подтверждение. В теле ошибки есть `error.method`: `"passkey"` — `POST /api/auth/stepup/options` → `navigator.credentials.get` → `POST /api/auth/stepup/verify`, затем повторить исходный запрос (подтверждение действует 5 минут); `"password"` — у пользователя нет ни одного passkey, нужно повторить исходный запрос с `"password": "<пароль>"` в теле. Неверный пароль даёт снова 403 `stepup_required` с `message: "Неверный пароль"`.
 - Маскирование: клиент ОБЯЗАН прогнать через `shared/mask.js` до отправки любой свободный текст — задачу, `feedback` для replan, `note` для rerun (`mask(text, state)` → `{ text, state, found }`, где `found: [{ type, token, label }]`, а `summarize(found)` даёт строку вида «1 номер карты, 1 телефон»). `state` (`{ v: 1, map, rev, counters }`) хранится в `localStorage` под ключом `mask:<runId>` (до создания run — во временном ключе, затем переложить) и при показе/скачивании значения подставляются обратно (`unmask`). Сервер повторно маскирует всё, что уходит в Anthropic API (второй слой; новые находки получают токены вида `[ТИП-S1]`). Токены имеют вид `[КАРТА-1]`, `[ТЕЛЕФОН-2]` и т. п.
 
@@ -40,17 +41,19 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 |---|---|---|
 | GET | `/api/auth/state` | → `{ setupRequired, user: User\|null, csrf\|null, telegramBot: "<username>"\|null, rpId }` |
 | POST | `/api/setup` | `{ token, email, name, password }` → `{ user, csrf }`. Только пока пользователей нет; `token` = переменная окружения `SETUP_TOKEN`. Иначе 409 `setup_done`. |
-| POST | `/api/auth/login` | `{ email, password }` → `{ user, csrf }`. 401 при ошибке; 423 `locked` после 10 неудач на 15 минут; 429 `rate_limited`. |
+| POST | `/api/auth/login` | `{ email, password }` → `{ user, csrf }`. 401 при ошибке. 423 `locked`: 10 неудач с одного адреса за 15 минут для этой почты или 50 неудач со всех адресов за час — ответ одинаков для существующих и несуществующих адресов; вход по passkey блокировкой не затрагивается. 429 `rate_limited` — лимит частоты по адресу (10 в минуту). |
 | POST | `/api/auth/logout` | → `{ ok: true }` |
 | POST | `/api/auth/logout-all` | → `{ ok: true }` (закрывает все сессии пользователя) |
-| POST | `/api/auth/passkey/register/options` | `{}` → `PublicKeyCredentialCreationOptionsJSON` (нужна сессия) |
-| POST | `/api/auth/passkey/register/verify` | `{ response, name }` → `{ ok, passkey: {id, name, createdAt} }` |
+| POST | `/api/auth/passkey/register/options` | `{}` → `PublicKeyCredentialCreationOptionsJSON` (сессия + step-up: окно после входа, пароль или существующий passkey) |
+| POST | `/api/auth/passkey/register/verify` | `{ response, name }` → `{ ok, passkey: {id, name, createdAt} }` (step-up) |
 | POST | `/api/auth/passkey/login/options` | `{}` → `PublicKeyCredentialRequestOptionsJSON` (discoverable, без email) |
 | POST | `/api/auth/passkey/login/verify` | `{ response }` → `{ user, csrf }` |
 | POST | `/api/auth/stepup/options` | `{}` → `PublicKeyCredentialRequestOptionsJSON` (ключи текущего пользователя) |
 | POST | `/api/auth/stepup/verify` | `{ response }` → `{ ok, validUntil }` |
-| GET | `/api/invites/:token` | → `{ email, role, valid, expiresAt }` |
-| POST | `/api/invites/:token/accept` | `{ name, password }` → `{ user, csrf }` |
+| POST | `/api/invites/check` | `{ token }` → `{ email, role, valid, expiresAt }` |
+| POST | `/api/invites/accept` | `{ token, name, password }` → `{ user, csrf }`. 410 — ссылка недействительна; 409 — уже использована (в том числе при одновременном принятии) |
+
+Токен приглашения передаётся только в теле: пути запросов попадают в журналы прокси. Старые формы `GET /api/invites/:token` и `POST /api/invites/:token/accept` пока работают для совместимости.
 
 Браузерная библиотека WebAuthn отдаётся сервером как `/vendor/simplewebauthn-browser.js` (UMD, глобал `SimpleWebAuthnBrowser`: `startRegistration({ optionsJSON })`, `startAuthentication({ optionsJSON })`).
 
@@ -62,8 +65,8 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 |---|---|---|
 | GET | `/api/me` | → `{ user, passkeys: [{id, name, createdAt, lastUsedAt}] }` |
 | DELETE | `/api/me/passkeys/:id` | → `{ ok }` (step-up) |
-| POST | `/api/me/password` | `{ current, next }` → `{ ok }` |
-| POST | `/api/me/telegram/link` | `{}` → `{ code, deepLink, expiresAt }` (deepLink = `https://t.me/<bot>?start=link_<code>`, 10 минут) |
+| POST | `/api/me/password` | `{ current, next, revokeFactors? }` → `{ ok }`. Закрывает все прочие сессии; `revokeFactors: true` дополнительно удаляет все passkey и привязку Telegram («меня взломали»). |
+| POST | `/api/me/telegram/link` | `{}` → `{ code, deepLink, expiresAt }` (step-up; deepLink = `https://t.me/<bot>?start=link_<code>`, 10 минут) |
 | DELETE | `/api/me/telegram` | → `{ ok }` |
 
 ## Агенты и прогоны
@@ -72,20 +75,22 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 |---|---|---|
 | GET | `/api/agents` | → `{ agents: [Agent] }` |
 | GET | `/api/runs?scope=mine\|team\|all` | → `{ runs: [Run без plan] }`, новые сверху, 100 шт. `all` — только админ. |
-| POST | `/api/runs` | `{ task, mode, depth, agents?, agent?, visibility? }` → `{ run }` (status `planning`). Для `mode:"single"` обязателен `agent`; план из одного шага утверждается сам. Для `manual` — `agents` (непустой список). `task` уже замаскирован клиентом. |
+| POST | `/api/runs` | `{ task, mode, depth, agents?, agent?, visibility? }` → `{ run }` (status `planning`). Для `mode:"single"` обязателен `agent`; план из одного шага утверждается сам (если не хватает бюджета — остаётся ждать утверждения). Для `manual` — `agents` (непустой список). `task` уже замаскирован клиентом; всё, что клиент пропустил, сервер маскирует до записи (токены `[ТИП-S1]`). 402 — нет бюджета даже на планирование; 429 — уже идёт максимум прогонов (по умолчанию 3 на пользователя, 12 на студию). |
 | GET | `/api/runs/:id` | → `{ run, steps: [Step], artifacts: [Artifact без content] }` |
 | GET | `/api/runs/:id/events` | SSE, см. ниже. Поддерживает `Last-Event-ID`. |
-| POST | `/api/runs/:id/approve` | `{ removeSteps?: ["s3"], via: "web"\|"telegram", password?, initData? }` → `{ run }`. Step-up обязателен (или `password`, если нет passkey; для `via:"telegram"` — свежий `initData`). 402 `budget_exceeded`, если оценка превышает остаток бюджета. |
-| POST | `/api/runs/:id/replan` | `{ feedback }` → `{ run }` (снова `planning` → `awaiting_approval`) |
+| POST | `/api/runs/:id/approve` | `{ removeSteps?: ["s3"], via: "web"\|"telegram", password?, initData? }`. Веб: step-up обязателен → `{ run }`. Telegram (только сессия Mini App + свежий `initData`): план сразу НЕ утверждается — ответ 202 `{ pending: "telegram_confirm", message, run }`, бот присылает в чат одноразовую кнопку «✅ Утвердить план» (10 минут), утверждение происходит по её нажатию владельцем. 402 `budget_exceeded`, если оценка больше остатка бюджета с учётом резерва идущих прогонов; 429 — лимит активных прогонов. |
+| POST | `/api/runs/:id/replan` | `{ feedback }` → `{ run }` (снова `planning` → `awaiting_approval`); `feedback` маскируется клиентом и сервером; 402, если нет бюджета на планирование |
 | POST | `/api/runs/:id/reject` | → `{ run }` |
 | POST | `/api/runs/:id/stop` | → `{ run }` |
-| POST | `/api/runs/:id/steps/:stepId/rerun` | `{ note? }` → `{ run }` (шаг и все зависимые снова `pending`) |
+| POST | `/api/runs/:id/steps/:stepId/rerun` | `{ note? }` → `{ run }` (шаг и все зависимые снова `pending`); 402, если оценка повтора больше остатка бюджета |
 | PATCH | `/api/runs/:id` | `{ visibility }` → `{ run }` (владелец) |
 | DELETE | `/api/runs/:id` | → `{ ok }` (владелец или админ, step-up) |
 | GET | `/api/artifacts/:id` | → `{ artifact }` (с `content`) |
 | GET | `/api/runs/:id/bundle` | → `{ run, artifacts: [Artifact с content] }` — клиент сам собирает .md/.zip и снимает маски |
 
 Права: владелец видит и меняет свои прогоны; `team`-прогоны видят все активные пользователи; `viewer` не создаёт прогоны; админ видит всё.
+
+Бюджет: суммы в API — доллары США числом, на сервере хранятся и сравниваются в целых микродолларах (1 USD = 1 000 000, округление HALF_UP). Утверждённый прогон резервирует свою верхнюю оценку до завершения: остаток = лимит − израсходовано за месяц − резерв идущих прогонов. Расход учитывается и при остановке или ошибке (частичный ответ модели).
 
 ## События (SSE `GET /api/runs/:id/events`)
 
@@ -105,6 +110,9 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 | `log` | `{ text, level: "info"\|"warn"\|"error", agent? }` — журнал JARVIS |
 | `run.done` | `{ summary, costUsd, status }` — `status`: `done` или `failed` |
 | `sync` | `{ lastId, ts }` — конец повтора истории (не сохраняется) |
+| `revoked` | `{ ts }` — доступ к прогону пропал (выход, отключение пользователя, отвязка Telegram, прогон стал приватным); сервер закрывает поток, переподключаться не нужно |
+
+Права подписчика перепроверяются каждые 20 с и сразу при выходе, отключении пользователя, смене видимости. Не больше 8 потоков на пользователя (иначе 429).
 
 ## Кабинет администратора (роль admin; изменяющие запросы — step-up)
 
@@ -126,7 +134,7 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 
 | Метод | Путь | Тело → Ответ |
 |---|---|---|
-| POST | `/tg/webhook/:secret` | вебхук бота (secret = `TELEGRAM_WEBHOOK_SECRET`) |
+| POST | `/tg/webhook` | вебхук бота: секрет `TELEGRAM_WEBHOOK_SECRET` только в заголовке `X-Telegram-Bot-Api-Secret-Token` (старый адрес `/tg/webhook/:secret` принимается до перерегистрации). Обновления: `message` (привязка `/start link_<code>`), `callback_query` (кнопки «Утвердить план») |
 | POST | `/api/tg/auth` | `{ initData }` → `{ user, csrf }` или 403 `forbidden` с `code: "not_linked"` в message, если аккаунт не привязан |
 | GET | `/tg/` | Mini App (статические файлы `public/tg/`) |
 
@@ -134,7 +142,7 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 
 ## Переменные окружения
 
-`ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (по умолчанию `https://api.anthropic.com`; в тестах — мок), `DATA_DIR` (по умолчанию `./data`; на Railway `/app/data`), `SETUP_TOKEN`, `SKILLS_KEY` (ключ расшифровки `skills/skills.enc`), `RP_ID`/`ORIGIN` (по умолчанию из `RAILWAY_PUBLIC_DOMAIN`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU`, `LEGACY_SESSIONS_FILE` (импорт архива v4), `NODE_ENV`.
+`MAX_ACTIVE_RUNS_PER_USER` (3), `MAX_ACTIVE_RUNS_TOTAL` (12), `TRUST_X_REAL_IP` (1 — брать адрес клиента из `X-Real-IP`; на Railway включено автоматически; `X-Forwarded-For` не используется), `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (по умолчанию `https://api.anthropic.com`; в тестах — мок), `DATA_DIR` (по умолчанию `./data`; на Railway `/app/data`), `SETUP_TOKEN`, `SKILLS_KEY` (ключ расшифровки `skills/skills.enc`), `RP_ID`/`ORIGIN` (по умолчанию из `RAILWAY_PUBLIC_DOMAIN`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU`, `LEGACY_SESSIONS_FILE` (импорт архива v4), `NODE_ENV`.
 
 ## Статика и безопасность страниц
 
@@ -142,4 +150,4 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 - `GET /shared/mask.js` → `shared/mask.js` (UMD, глобал `window.Mask`).
 - `GET /vendor/simplewebauthn-browser.js` → UMD-сборка `@simplewebauthn/browser` (глобал `SimpleWebAuthnBrowser`).
 - `GET /proto/:artifactId` → HTML-прототип (артефакт `kind: "html"`) для показа в `<iframe src="/proto/<id>" sandbox="allow-scripts allow-forms">` или в новой вкладке. Ответ идёт с заголовком `Content-Security-Policy: sandbox allow-scripts allow-forms; …` — прототип исполняется в изолированном origin и не видит cookie и API студии. Данные в прототипе — в замаскированном виде.
-- CSP основных страниц: `default-src 'self'; script-src 'self' https://telegram.org; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Значит: никаких inline `<script>` и атрибутов-обработчиков (`onclick=` и т. п.) — только внешние JS-файлы и `addEventListener`; `iframe srcdoc` с прототипом не сработает — используйте `/proto/:id`.
+- CSP основных страниц: `default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: blob:; connect-src 'self'; frame-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`. Значит: никаких inline `<script>` и атрибутов-обработчиков (`onclick=` и т. п.) — только внешние JS-файлы и `addEventListener`; `iframe srcdoc` с прототипом не сработает — используйте `/proto/:id`.
