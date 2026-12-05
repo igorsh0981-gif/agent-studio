@@ -130,7 +130,7 @@ async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }
     };
   });
 
-  app.get('/api/admin/skills', { preHandler: pre }, async () => ({ skills: skills.list() }));
+  app.get('/api/admin/skills', { preHandler: pre }, async () => ({ skills: skills.list(), bundle: { source: skills.bundleSource(), sha256: skills.bundleHash() } }));
 
   app.get('/api/admin/skills/:agent', { preHandler: pre }, async (request, reply) => {
     if (!Object.prototype.hasOwnProperty.call(byId, request.params.agent)) return sendError(reply, 404, 'not_found', 'Агент не найден');

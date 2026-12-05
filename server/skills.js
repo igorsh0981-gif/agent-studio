@@ -34,7 +34,7 @@ const SEALED_DIR = path.join(__dirname, '..', 'skills', 'sealed');
 const SEAL_INFO = Buffer.from('agent-studio/skills-sealed/v1');
 
 function stripFrontmatter(md) {
-  return String(md).replace(/^---\n[\s\S]*?\n---\n/, '').trim();
+  return String(md).replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n/, '').trim();
 }
 
 // ── Симметричный бандл (skills.enc + SKILLS_KEY) — прежняя схема, остаётся запасной ──
@@ -43,7 +43,7 @@ function loadSymmetric(log) {
   try {
     const raw = Buffer.from(fs.readFileSync(BUNDLE, 'utf8').trim(), 'base64');
     const key = Buffer.from(config.skillsKey, 'base64');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12), { authTagLength: 16 });
     decipher.setAuthTag(raw.subarray(12, 28));
     const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
     return JSON.parse(plain);
@@ -68,23 +68,39 @@ const kidOf = (pubDer) => crypto.createHash('sha256').update(pubDer).digest('hex
 const sealKey = (shared, epkDer, rpubDer) => Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.concat([epkDer, rpubDer]), SEAL_INFO, 32));
 const spki = (der) => crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
 
-function recipient(dataDir) {
+function recipient(dataDir, log) {
   const file = path.join(dataDir, 'skills-recipient.pem');
-  let privateKey;
-  if (fs.existsSync(file)) privateKey = crypto.createPrivateKey(fs.readFileSync(file));
-  else {
+  if (!fs.existsSync(file)) {
     fs.mkdirSync(dataDir, { recursive: true });
-    privateKey = crypto.generateKeyPairSync('x25519').privateKey;
-    fs.writeFileSync(file, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600, flag: 'wx' });
+    const tmp = `${file}.${process.pid}.${crypto.randomBytes(4).toString('hex')}.tmp`;
+    const pk = crypto.generateKeyPairSync('x25519').privateKey;
+    fs.writeFileSync(tmp, pk.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600, flag: 'wx' });
+    try {
+      fs.linkSync(tmp, file); // атомарно: второй процесс получит EEXIST и прочитает готовый файл
+    } catch (e) {
+      if (e.code !== 'EEXIST') throw e;
+    } finally {
+      fs.rmSync(tmp, { force: true });
+    }
   }
+  const mode = fs.statSync(file).mode & 0o777;
+  if (mode & 0o077) log && log.warn({ mode: mode.toString(8) }, 'skills recipient key file is readable by others — chmod 600');
+  const privateKey = crypto.createPrivateKey(fs.readFileSync(file));
+  if (privateKey.asymmetricKeyType !== 'x25519') throw new Error('skills-recipient.pem: нужен ключ X25519');
   const pubDer = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
   return { privateKey, publicKey: pubDer.toString('base64'), kid: kidOf(pubDer) };
 }
 
-function sealBundle(obj, recipientPublicKeyB64) {
+// Подпись бандла (Ed25519): без неё любой, у кого есть открытый ключ сервера, смог бы
+// подложить свои инструкции агентам. Проверочные ключи упаковщиков закреплены в коде
+// (server/skill-signers.js) — их смена видна в обычном ревью кода, в отличие от бинарного бандла.
+const signedPart = (b) => Buffer.from(JSON.stringify([b.v, b.kid, b.epk, b.iv, b.tag, b.ct]));
+
+function sealBundle(obj, recipientPublicKeyB64, signerPrivateKey) {
   const rpubDer = Buffer.from(String(recipientPublicKeyB64).trim(), 'base64');
   const rpub = spki(rpubDer);
   if (rpub.asymmetricKeyType !== 'x25519') throw new Error('нужен открытый ключ X25519');
+  if (!signerPrivateKey || signerPrivateKey.asymmetricKeyType !== 'ed25519') throw new Error('нужен ключ подписи Ed25519');
   const eph = crypto.generateKeyPairSync('x25519');
   const epkDer = eph.publicKey.export({ type: 'spki', format: 'der' });
   const key = sealKey(crypto.diffieHellman({ privateKey: eph.privateKey, publicKey: rpub }), epkDer, rpubDer);
@@ -93,26 +109,32 @@ function sealBundle(obj, recipientPublicKeyB64) {
   const c = crypto.createCipheriv('aes-256-gcm', key, iv);
   c.setAAD(Buffer.from(`v1:${kid}`));
   const ct = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
-  return { v: 1, kid, epk: epkDer.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+  const b = { v: 1, kid, epk: epkDer.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+  const signerDer = crypto.createPublicKey(signerPrivateKey).export({ type: 'spki', format: 'der' });
+  return { ...b, signer: signerDer.toString('base64'), sig: crypto.sign(null, signedPart(b), signerPrivateKey).toString('base64') };
 }
 
-function openSealed(sealed, rec) {
+function openSealed(sealed, rec, signers = require('./skill-signers').SIGNERS) {
   if (!sealed || sealed.v !== 1 || sealed.kid !== rec.kid) throw new Error('бандл запечатан для другого ключа');
+  if (!sealed.signer || !signers.includes(sealed.signer)) throw new Error('бандл подписан незакреплённым ключом');
+  if (!crypto.verify(null, signedPart(sealed), spki(Buffer.from(sealed.signer, 'base64')), Buffer.from(String(sealed.sig || ''), 'base64'))) {
+    throw new Error('подпись бандла неверна');
+  }
   const epkDer = Buffer.from(sealed.epk, 'base64');
   const rpubDer = Buffer.from(rec.publicKey, 'base64');
   const key = sealKey(crypto.diffieHellman({ privateKey: rec.privateKey, publicKey: spki(epkDer) }), epkDer, rpubDer);
-  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'));
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'), { authTagLength: 16 });
   d.setAAD(Buffer.from(`v1:${sealed.kid}`));
   d.setAuthTag(Buffer.from(sealed.tag, 'base64'));
   return JSON.parse(Buffer.concat([d.update(Buffer.from(sealed.ct, 'base64')), d.final()]).toString('utf8'));
 }
 
-function loadSealed(rec, log, dir = SEALED_DIR) {
+function loadSealed(rec, log, dir = SEALED_DIR, signers) {
   if (!rec || !/^[0-9a-f]{16}$/.test(rec.kid)) return null;
   const file = path.join(dir, `${rec.kid}.json`);
   if (!fs.existsSync(file)) return null;
   try {
-    return openSealed(JSON.parse(fs.readFileSync(file, 'utf8')), rec);
+    return openSealed(JSON.parse(fs.readFileSync(file, 'utf8')), rec, signers);
   } catch (e) {
     log && log.warn({ err: e.message, kid: rec.kid }, 'sealed skills bundle open failed');
     return null;
@@ -124,23 +146,31 @@ function createSkills(db, log, opts = {}) {
   let rec = null;
   if (opts.dataDir) {
     try {
-      rec = recipient(opts.dataDir);
-      log && log.info({ kid: rec.kid, publicKey: rec.publicKey }, 'skills recipient key (public)');
+      rec = recipient(opts.dataDir, log);
     } catch (e) {
       log && log.warn({ err: e.message }, 'skills recipient key unavailable');
     }
   }
   let bundle = null;
   let bundleSource = 'none';
+  let bundleHash = null;
   function loadBundle() {
     if (bundle) return bundle;
-    const sealed = loadSealed(rec, log, opts.sealedDir);
-    if (sealed) { bundle = sealed; bundleSource = 'sealed'; } else {
-      const sym = loadSymmetric(log);
-      bundle = sym || {};
-      bundleSource = sym ? 'symmetric' : 'none';
+    const sealed = loadSealed(rec, log, opts.sealedDir, opts.signers);
+    const sym = loadSymmetric(log) || {};
+    if (sealed && Object.keys(sealed).length) {
+      bundle = { ...sym, ...sealed }; // агент, которого нет в запечатанном бандле, берётся из прежнего
+      bundleSource = 'sealed';
+    } else {
+      bundle = sym;
+      bundleSource = Object.keys(sym).length ? 'symmetric' : 'none';
     }
-    log && log.info({ source: bundleSource, agents: Object.keys(bundle).length }, 'skills bundle');
+    bundleHash = crypto.createHash('sha256').update(JSON.stringify(Object.entries(bundle).sort())).digest('hex').slice(0, 16);
+    const info = { source: bundleSource, agents: Object.keys(bundle).length, sha256: bundleHash };
+    if (rec) { info.kid = rec.kid; info.publicKey = rec.publicKey; }
+    // открытый ключ сервера нужен для упаковки; если бандла для него нет — пишем заметнее
+    if (bundleSource === 'sealed') log && log.info(info, 'skills bundle');
+    else log && log.warn(info, 'skills bundle: no sealed bundle for this server key');
     return bundle;
   }
   function get(agentId) {
@@ -172,7 +202,7 @@ function createSkills(db, log, opts = {}) {
     return version;
   }
   loadBundle(); // при старте: в логе видно, откуда взяты скиллы
-  return { get, list, put, recipient: () => rec && { kid: rec.kid, publicKey: rec.publicKey }, bundleSource: () => (loadBundle(), bundleSource) };
+  return { get, list, put, recipient: () => rec && { kid: rec.kid, publicKey: rec.publicKey }, bundleSource: () => (loadBundle(), bundleSource), bundleHash: () => (loadBundle(), bundleHash) };
 }
 
 module.exports = { createSkills, encryptBundle, sealBundle, openSealed, recipient, stripFrontmatter, BUILTIN };
