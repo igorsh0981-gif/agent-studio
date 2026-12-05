@@ -186,7 +186,6 @@ test.describe('Варианты прогона', () => {
 
   test('после перезапуска шага итоговое резюме получает новую версию, а не второй v1', async ({ playwright }) => {
     // orchestrator.js:553-556 — finalize() всегда вставляет artifact key='summary' с version=1.
-    serverBug(test, 'повторный finalize() создаёт второй «Итоговое резюме JARVIS» с той же version=1 (server/orchestrator.js:555)');
     const admin = await adminApi(playwright);
     const run = await createRunApi(admin, 'Вариант: версия резюме после перезапуска', { depth: 'quick' });
     await waitRunStatus(admin, run.id, 'awaiting_approval');

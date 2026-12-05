@@ -42,7 +42,8 @@ async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }
       return sendError(reply, 400, 'validation', 'Нельзя снять права администратора или отключить самого себя');
     }
     const admins = db.prepare("SELECT COUNT(*) n FROM users WHERE role = 'admin' AND status = 'active'").get().n;
-    if (u.role === 'admin' && admins <= 1 && ((upd.role && upd.role !== 'admin') || upd.status === 'disabled')) {
+    // последний АКТИВНЫЙ администратор: отключённого админа понизить можно
+    if (u.role === 'admin' && u.status === 'active' && admins <= 1 && ((upd.role && upd.role !== 'admin') || upd.status === 'disabled')) {
       return sendError(reply, 400, 'validation', 'Должен остаться хотя бы один активный администратор');
     }
     const keys = Object.keys(upd);

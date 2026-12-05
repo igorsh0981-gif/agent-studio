@@ -381,8 +381,10 @@ function createOrchestrator({ db, events, skills, log }) {
     st.executing = true;
     st.stopping = false;
     const running = new Map();
+    const starts = new Map(); // сколько раз шаг запускался в этом проходе: защита от бесконечного цикла
     try {
       for (;;) {
+        await new Promise((r) => setImmediate(r)); // уступаем event loop: сервер отвечает на запросы и при сбое логики
         if (st.stopping) break;
         const steps = q.steps.all(runId);
         const byPlan = new Map(steps.map((s) => [s.plan_id, s]));
@@ -402,6 +404,14 @@ function createOrchestrator({ db, events, skills, log }) {
           && json(s.depends_on, []).every((d) => done(fresh.find((x) => x.plan_id === d) || { status: 'accepted' })));
         for (const s of ready) {
           if (running.size >= config.limits.maxConcurrentSteps) break;
+          const n = (starts.get(s.id) || 0) + 1;
+          starts.set(s.id, n);
+          if (n > (MAX_ROUNDS.full + 2)) {
+            setStep(s.id, { status: 'failed', finished_at: now() });
+            events.emit(runId, 'step.status', { stepId: s.id, status: 'failed', round: s.round });
+            logEv(runId, `«${s.title}» не удалось выполнить — шаг остановлен`, 'error', 'jarvis');
+            continue;
+          }
           running.set(s.id, runStep(runId, s.id).finally(() => running.delete(s.id)));
         }
         if (!running.size) break;
@@ -445,7 +455,8 @@ function createOrchestrator({ db, events, skills, log }) {
     const maxRounds = MAX_ROUNDS[run.depth] || 2;
     let remarks = null;
     let prevOutput = null;
-    for (let round = step.round + 1; round <= maxRounds; round++) {
+    // прерванный шаг повторяет свой раунд; хотя бы одна попытка есть всегда (иначе шаг «застревает» в pending)
+    for (let round = Math.min(step.round + 1, maxRounds); round <= maxRounds; round++) {
       if (st.stopping) return;
       if (budgetLeftMicro(run.user_id, runId) <= 0) {
         st.stopping = true;
@@ -454,8 +465,8 @@ function createOrchestrator({ db, events, skills, log }) {
         return;
       }
       setStep(stepId, { status: round > 1 ? 'rework' : 'running', round, started_at: step.started_at || now() });
-      events.emit(runId, 'step.status', { stepId, status: round > 1 ? 'rework' : 'running', round });
       logEv(runId, round > 1 ? `Возвращаю «${step.title}» на доработку (раунд ${round})` : `Поручаю «${step.title}» агенту ${agent.name}`, round > 1 ? 'warn' : 'info', 'jarvis');
+      events.emit(runId, 'step.status', { stepId, status: round > 1 ? 'rework' : 'running', round });
       const p = json(run.plan);
       const userMsg = [
         `Задача пользователя:\n<task>\n${run.task}\n</task>`,
@@ -624,11 +635,13 @@ function createOrchestrator({ db, events, skills, log }) {
         });
         summary = r.text;
         const id = uuid();
+        // после перезапуска шагов резюме пишется новой версией, а не второй «версией 1»
+        const summaryVersion = (db.prepare("SELECT MAX(version) v FROM artifacts WHERE run_id = ? AND key = 'summary'").get(runId).v || 0) + 1;
         db.prepare('INSERT INTO artifacts(id, run_id, step_id, key, name, kind, version, content, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
-          .run(id, runId, null, 'summary', 'Итоговое резюме JARVIS', 'md', 1, summary, now());
-        events.emit(runId, 'artifact', { artifact: { id, runId, stepId: null, key: 'summary', name: 'Итоговое резюме JARVIS', kind: 'md', version: 1, createdAt: now() } });
+          .run(id, runId, null, 'summary', 'Итоговое резюме JARVIS', 'md', summaryVersion, summary, now());
+        events.emit(runId, 'artifact', { artifact: { id, runId, stepId: null, key: 'summary', name: 'Итоговое резюме JARVIS', kind: 'md', version: summaryVersion, createdAt: now() } });
       } catch (e) {
-        logEv(runId, `Не удалось составить резюме: ${e.message}`, 'warn', 'jarvis');
+        logEv(runId, `Не удалось составить резюме: ${userMessage(e)}`, 'warn', 'jarvis');
       }
     }
     const status = failed.length && !steps.some((s) => s.status === 'accepted') ? 'failed' : 'done';
@@ -695,7 +708,7 @@ function createOrchestrator({ db, events, skills, log }) {
     const st = state(runId);
     st.stopping = true;
     for (const c of st.controllers) c.abort();
-    db.prepare("UPDATE steps SET status = 'pending' WHERE run_id = ? AND status IN ('running','review','rework')").run(runId);
+    db.prepare("UPDATE steps SET status = 'pending', round = MAX(round - 1, 0) WHERE run_id = ? AND status IN ('running','review','rework')").run(runId);
     setStatus(runId, 'stopped', { finished_at: now(), error: 'Остановлен пользователем' });
     logEv(runId, 'Прогон остановлен', 'warn', 'jarvis');
     return q.run.get(runId);
@@ -738,7 +751,7 @@ function createOrchestrator({ db, events, skills, log }) {
   function resumeAll() {
     for (const r of db.prepare("SELECT id, status FROM runs WHERE status IN ('planning','running')").all()) {
       if (r.status === 'planning') { setImmediate(() => plan(r.id).catch((e) => log.error({ err: e.message, runId: r.id }, 'plan crashed'))); continue; }
-      db.prepare("UPDATE steps SET status = 'pending' WHERE run_id = ? AND status IN ('running','review','rework')").run(r.id);
+      db.prepare("UPDATE steps SET status = 'pending', round = MAX(round - 1, 0) WHERE run_id = ? AND status IN ('running','review','rework')").run(r.id);
       logEv(r.id, 'Сервер перезапущен — продолжаю прогон', 'warn', 'jarvis');
       setImmediate(() => execute(r.id).catch((e) => log.error({ err: e.message, runId: r.id }, 'execute crashed')));
     }

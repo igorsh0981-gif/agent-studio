@@ -268,7 +268,7 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
 
   // ── Маршруты ─────────────────────────────────────────────────────────────
   async function routes(app, { getBotUsername }) {
-    const authRate = { config: { rateLimit: { max: 10, timeWindow: '1 minute' } } };
+    const authRate = { config: { rateLimit: { max: 10, timeWindow: '1 minute', keyGenerator: (req) => `ip:${req.clientIp}` } } };
     const meta = (request) => ({ ip: request.clientIp, ua: request.headers['user-agent'], fresh: true });
 
     app.get('/api/auth/state', async (request) => {

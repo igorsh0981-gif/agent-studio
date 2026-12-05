@@ -215,7 +215,6 @@ test.describe('Кабинет администратора', () => {
 
   test('отключённого администратора можно понизить: правило «последний админ» считает только активных', async ({ playwright }) => {
     // routes-admin.js:40-43 — проверка не учитывает, что сам изменяемый админ уже отключён.
-    serverBug(test, 'понижение ОТКЛЮЧЁННОГО администратора отклоняется «Должен остаться хотя бы один активный администратор» (server/routes-admin.js:41)');
     const second = await createUser(playwright, admin, { role: 'admin', prefix: 'admin2' });
     await admin.patch(`/api/admin/users/${second.id}`, { status: 'disabled' }, { stepup: true });
     const r = await admin.patch(`/api/admin/users/${second.id}`, { role: 'member' }, { stepup: true, expectOk: false });

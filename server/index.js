@@ -65,11 +65,23 @@ async function buildApp(opts = {}) {
 
   app.decorateRequest('clientIp', { getter() { return clientIp(this); } });
   await app.register(require('@fastify/cookie'));
+  // Общий лимит — только на API и вебхук (статика не ограничивается: офис за одним NAT-адресом).
+  // Ключ — пользователь действующей сессии, иначе адрес; входы и приглашения — всегда по адресу (authRate).
+  const qSessionUser = db.prepare('SELECT user_id, expires_at FROM sessions WHERE id_hash = ?');
+  const rateKey = (req) => {
+    const sid = req.cookies && req.cookies.sid;
+    if (typeof sid === 'string' && sid.length <= 100) {
+      const s = qSessionUser.get(require('./util').sha256(sid));
+      if (s && Date.parse(s.expires_at) > Date.now()) return `u:${s.user_id}`;
+    }
+    return `ip:${clientIp(req)}`;
+  };
   await app.register(require('@fastify/rate-limit'), {
     global: true,
     max: 600,
     timeWindow: '1 minute',
-    keyGenerator: (req) => clientIp(req),
+    keyGenerator: rateKey,
+    allowList: (req) => !(req.url.startsWith('/api/') || req.url.startsWith('/tg/webhook') || req.url.startsWith('/proto/')),
     errorResponseBuilder: (req, ctx) => ({ statusCode: 429, error: { code: 'rate_limited', message: `Слишком много запросов. Повторите через ${Math.ceil(ctx.ttl / 1000)} с` } }),
   });
   await app.register(require('@fastify/helmet'), {

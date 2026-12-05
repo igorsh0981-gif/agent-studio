@@ -229,7 +229,6 @@ test.describe('Дефекты оркестратора (отдельный се�
     // runStep (orchestrator.js:377) начинает с round+1 > maxRounds и сразу выходит, шаг остаётся pending,
     // а execute() (orchestrator.js:314-338) бесконечно перезапускает его в цикле микрозадач — event loop
     // занят, сервер перестаёт отвечать на любые запросы.
-    serverBug(test, 'stop()+rerun (и рестарт сервера) подвешивают процесс: шаг с round=maxRounds в pending (server/orchestrator.js:377, 619, 653)');
     test.setTimeout(120_000);
     const stack = await startStack(testInfo, { port: 3223, mockPort: 4223, mockEnv: { MOCK_DELAY_MS: '60' } });
     try {
