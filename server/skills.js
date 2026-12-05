@@ -12,11 +12,11 @@ const BUNDLE = path.join(__dirname, '..', 'skills', 'skills.enc');
 const BUILTIN = {
   jarvis: 'Ты руководитель проекта мобильного банка Milliy 3.0 (НБУ). Формулируй задачи по SMART, приоритизируй по RICE, риски — с вероятностью, влиянием и мерами.',
   ba: 'Ты бизнес-аналитик банковских проектов. Выявляй гэпы и неоднозначности, декомпозируй эпики в User Stories с критериями приёмки, строй RTM, описывай интеграции (iABS, IBM ESB, My ID, UzCard, HUMO, Paynet).',
-  sa: 'Ты системный аналитик банковских проектов. Проектируй REST API (OpenAPI 3.0), sequence- и state-диаграммы PlantUML, модели данных и DDL, Use Case спецификации.',
+  sa: 'Ты системный аналитик банковских проектов. Проектируй REST API (OpenAPI 3.1), sequence- и state-диаграммы PlantUML, модели данных и DDL, Use Case спецификации.',
   arch: 'Ты solution-архитектор банковских проектов: C4 (Context, Container, Component), ADR с вариантами и trade-offs, NFR → архитектурные решения, интеграции через API Gateway и ESB.',
-  dev: 'Ты разработчик Milliy 3.0: Backend Java 21 + Spring Boot 3, Android Kotlin + Jetpack Compose, iOS Swift + SwiftUI, веб-админка React + TypeScript + Ant Design. Деньги — только BigDecimal/целые в минимальных единицах, время — ISO 8601 UTC.',
+  dev: 'Ты разработчик Milliy 3.0: Backend Java 21/25 LTS + Spring Boot (версия — по утверждённому стеку банка), Android Kotlin + Jetpack Compose, iOS Swift + SwiftUI, веб-админка React + TypeScript + Ant Design. Деньги — только BigDecimal/целые в минимальных единицах, время — ISO 8601 UTC.',
   ui: 'Ты дизайнер интерфейсов мобильного банка: привычность действий важнее эффектов, доступность (контраст 4.5:1, тач-цели 44 pt), состояния загрузки/пусто/ошибка/нет сети.',
-  qa: 'Ты QA-инженер банковского мобильного приложения: позитивные, негативные и граничные сценарии, регресс, проверка безопасности и денежных операций.',
+  qa: 'Ты QA-инженер банковского мобильного приложения: тест-кейсы с привязкой к критериям приёмки, техники тест-дизайна (классы эквивалентности, граничные значения, таблицы решений, переходы состояний), негативные сценарии денежных операций (двойное списание, таймауты, частичные отказы), безопасность по OWASP MASVS 2.1 и API Security Top 10:2023, чек-лист релиза с вердиктом.',
   cr: 'Ты старший ревьюер банковского кода: безопасность, корректность, ошибки, конкурентность, регуляторика. Каждое замечание — с уровнем критичности, местоположением, доказательством и нарушенным стандартом.',
   doc: [
     'Ты готовишь протокол согласования фичи мобильного приложения Milliy 3.0 по шаблону НБУ (альбомный A4).',
@@ -30,30 +30,27 @@ const BUILTIN = {
   ].join('\n'),
 };
 
-let bundleCache = null;
+const SEALED_DIR = path.join(__dirname, '..', 'skills', 'sealed');
+const SEAL_INFO = Buffer.from('agent-studio/skills-sealed/v1');
 
 function stripFrontmatter(md) {
   return String(md).replace(/^---\n[\s\S]*?\n---\n/, '').trim();
 }
 
-function loadBundle(log) {
-  if (bundleCache) return bundleCache;
-  bundleCache = {};
-  if (!config.skillsKey || !fs.existsSync(BUNDLE)) return bundleCache;
+// ── Симметричный бандл (skills.enc + SKILLS_KEY) — прежняя схема, остаётся запасной ──
+function loadSymmetric(log) {
+  if (!config.skillsKey || !fs.existsSync(BUNDLE)) return null;
   try {
     const raw = Buffer.from(fs.readFileSync(BUNDLE, 'utf8').trim(), 'base64');
     const key = Buffer.from(config.skillsKey, 'base64');
-    const iv = raw.subarray(0, 12);
-    const tag = raw.subarray(12, 28);
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
+    const decipher = crypto.createDecipheriv('aes-256-gcm', key, raw.subarray(0, 12));
+    decipher.setAuthTag(raw.subarray(12, 28));
     const plain = Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString('utf8');
-    bundleCache = JSON.parse(plain);
+    return JSON.parse(plain);
   } catch (e) {
     log && log.warn({ err: e.message }, 'skills bundle decrypt failed — using built-in prompts');
-    bundleCache = {};
+    return null;
   }
-  return bundleCache;
 }
 
 function encryptBundle(obj, keyB64) {
@@ -64,15 +61,95 @@ function encryptBundle(obj, keyB64) {
   return Buffer.concat([iv, cipher.getAuthTag(), enc]).toString('base64');
 }
 
-function createSkills(db, log) {
+// ── Запечатанный бандл: шифруется открытым ключом сервера (X25519 + HKDF + AES-256-GCM) ──
+// Закрытый ключ создаётся сервером на его томе и никогда его не покидает; открытый ключ
+// печатается в лог при старте. Упаковка: node scripts/pack-skills.js <папка> --recipient <открытый ключ>.
+const kidOf = (pubDer) => crypto.createHash('sha256').update(pubDer).digest('hex').slice(0, 16);
+const sealKey = (shared, epkDer, rpubDer) => Buffer.from(crypto.hkdfSync('sha256', shared, Buffer.concat([epkDer, rpubDer]), SEAL_INFO, 32));
+const spki = (der) => crypto.createPublicKey({ key: der, format: 'der', type: 'spki' });
+
+function recipient(dataDir) {
+  const file = path.join(dataDir, 'skills-recipient.pem');
+  let privateKey;
+  if (fs.existsSync(file)) privateKey = crypto.createPrivateKey(fs.readFileSync(file));
+  else {
+    fs.mkdirSync(dataDir, { recursive: true });
+    privateKey = crypto.generateKeyPairSync('x25519').privateKey;
+    fs.writeFileSync(file, privateKey.export({ type: 'pkcs8', format: 'pem' }), { mode: 0o600, flag: 'wx' });
+  }
+  const pubDer = crypto.createPublicKey(privateKey).export({ type: 'spki', format: 'der' });
+  return { privateKey, publicKey: pubDer.toString('base64'), kid: kidOf(pubDer) };
+}
+
+function sealBundle(obj, recipientPublicKeyB64) {
+  const rpubDer = Buffer.from(String(recipientPublicKeyB64).trim(), 'base64');
+  const rpub = spki(rpubDer);
+  if (rpub.asymmetricKeyType !== 'x25519') throw new Error('нужен открытый ключ X25519');
+  const eph = crypto.generateKeyPairSync('x25519');
+  const epkDer = eph.publicKey.export({ type: 'spki', format: 'der' });
+  const key = sealKey(crypto.diffieHellman({ privateKey: eph.privateKey, publicKey: rpub }), epkDer, rpubDer);
+  const kid = kidOf(rpubDer);
+  const iv = crypto.randomBytes(12);
+  const c = crypto.createCipheriv('aes-256-gcm', key, iv);
+  c.setAAD(Buffer.from(`v1:${kid}`));
+  const ct = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
+  return { v: 1, kid, epk: epkDer.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+}
+
+function openSealed(sealed, rec) {
+  if (!sealed || sealed.v !== 1 || sealed.kid !== rec.kid) throw new Error('бандл запечатан для другого ключа');
+  const epkDer = Buffer.from(sealed.epk, 'base64');
+  const rpubDer = Buffer.from(rec.publicKey, 'base64');
+  const key = sealKey(crypto.diffieHellman({ privateKey: rec.privateKey, publicKey: spki(epkDer) }), epkDer, rpubDer);
+  const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'));
+  d.setAAD(Buffer.from(`v1:${sealed.kid}`));
+  d.setAuthTag(Buffer.from(sealed.tag, 'base64'));
+  return JSON.parse(Buffer.concat([d.update(Buffer.from(sealed.ct, 'base64')), d.final()]).toString('utf8'));
+}
+
+function loadSealed(rec, log, dir = SEALED_DIR) {
+  if (!rec || !/^[0-9a-f]{16}$/.test(rec.kid)) return null;
+  const file = path.join(dir, `${rec.kid}.json`);
+  if (!fs.existsSync(file)) return null;
+  try {
+    return openSealed(JSON.parse(fs.readFileSync(file, 'utf8')), rec);
+  } catch (e) {
+    log && log.warn({ err: e.message, kid: rec.kid }, 'sealed skills bundle open failed');
+    return null;
+  }
+}
+
+function createSkills(db, log, opts = {}) {
   const cache = new Map();
+  let rec = null;
+  if (opts.dataDir) {
+    try {
+      rec = recipient(opts.dataDir);
+      log && log.info({ kid: rec.kid, publicKey: rec.publicKey }, 'skills recipient key (public)');
+    } catch (e) {
+      log && log.warn({ err: e.message }, 'skills recipient key unavailable');
+    }
+  }
+  let bundle = null;
+  let bundleSource = 'none';
+  function loadBundle() {
+    if (bundle) return bundle;
+    const sealed = loadSealed(rec, log, opts.sealedDir);
+    if (sealed) { bundle = sealed; bundleSource = 'sealed'; } else {
+      const sym = loadSymmetric(log);
+      bundle = sym || {};
+      bundleSource = sym ? 'symmetric' : 'none';
+    }
+    log && log.info({ source: bundleSource, agents: Object.keys(bundle).length }, 'skills bundle');
+    return bundle;
+  }
   function get(agentId) {
     if (cache.has(agentId)) return cache.get(agentId);
     const row = db.prepare('SELECT * FROM skills WHERE agent = ?').get(agentId);
     let res;
     if (row) res = { content: row.content, source: 'db', version: row.version, updatedAt: row.updated_at };
     else {
-      const b = loadBundle(log)[agentId];
+      const b = loadBundle()[agentId];
       res = b ? { content: stripFrontmatter(b), source: 'bundle', version: 0, updatedAt: null }
         : { content: BUILTIN[agentId] || '', source: 'builtin', version: 0, updatedAt: null };
     }
@@ -94,7 +171,8 @@ function createSkills(db, log) {
     cache.delete(agentId);
     return version;
   }
-  return { get, list, put };
+  loadBundle(); // при старте: в логе видно, откуда взяты скиллы
+  return { get, list, put, recipient: () => rec && { kid: rec.kid, publicKey: rec.publicKey }, bundleSource: () => (loadBundle(), bundleSource) };
 }
 
-module.exports = { createSkills, encryptBundle, stripFrontmatter, BUILTIN };
+module.exports = { createSkills, encryptBundle, sealBundle, openSealed, recipient, stripFrontmatter, BUILTIN };

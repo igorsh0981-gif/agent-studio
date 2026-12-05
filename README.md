@@ -33,7 +33,9 @@ npm test                                 # юнит- и интеграционн
 | `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU` | переопределение моделей (необязательно) |
 | `LEGACY_SESSIONS_FILE` / `SESSIONS_FILE` | архив v4 для однократного импорта |
 
-Скиллы агентов хранятся в репозитории только в зашифрованном виде. Обновить бандл: `SKILLS_KEY=… npm run skills:pack -- <папка со скиллами>`. Администратор может переопределить скилл любого агента в кабинете — без передеплоя.
+Скиллы агентов хранятся в репозитории только в зашифрованном виде. Основная схема — запечатанный бандл: каждый сервер при первом старте создаёт на своём томе закрытый ключ (`skills-recipient.pem`, никуда не передаётся) и печатает в лог открытый ключ («skills recipient key (public)»). Обновить скиллы: `npm run skills:pack -- <папка со скиллами> --recipient <открытый ключ>` (по одному `--recipient` на сервер) → `skills/sealed/<kid>.json`, коммит, деплой. Прежний симметричный бандл `skills/skills.enc` + `SKILLS_KEY` остаётся запасным. Администратор может переопределить скилл любого агента в кабинете — без передеплоя.
+
+Состав бандла (агент → скиллы): JARVIS — jarvis-orchestrator + nbu-pm-assistant, BA — ba-analyst, SA — sa-analyst, ARCH — solution-architect, DEV — dev-spec-skillmd, QA — qa-engineer, UI — design-direction, CR — cr-code-reviewer, DOC — nbu-protocol. Общие для всех агентов правила работы в пайплайне и действующие редакции норм (OWASP, PCI DSS, OpenAPI, WCAG, закон РУз о ПДн) — в `server/norms.js`; при смене редакций обновлять там.
 
 ## Первичная настройка
 

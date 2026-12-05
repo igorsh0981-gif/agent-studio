@@ -4,9 +4,10 @@ const llm = require('./llm');
 const { AGENTS, byId, modelFor, costMicro } = require('./agents');
 const { now, uuid, json, monthKey, HttpError, fromMicro } = require('./util');
 const { getSetting } = require('./db');
+const { PIPELINE_RULES, NORMS } = require('./norms');
 
 const MAX_ROUNDS = { quick: 1, standard: 2, full: 3 }; // всего попыток на шаг
-const OUT_EST = { jarvis: 3000, ba: 6000, sa: 9000, arch: 6000, dev: 11000, ui: 9000, qa: 6000, cr: 5000, doc: 5000 };
+const OUT_EST = { jarvis: 3000, ba: 6000, sa: 11000, arch: 6000, dev: 11000, ui: 9000, qa: 7000, cr: 5000, doc: 5000 };
 const MASK_NOTE = 'Токены вида [КАРТА-1], [ТЕЛЕФОН-2], [ПИНФЛ-1], [ПАСПОРТ-1], [СЧЁТ-1], [ИНН-1], [EMAIL-1], [ФИО-1], [АДРЕС-1], [СЕКРЕТ-1], [CVV] — это замаскированные реальные данные. Используй их ровно в таком виде, не придумывай вместо них значения и не пытайся их раскрыть.';
 
 const PLAN_TOOL = {
@@ -216,14 +217,14 @@ function createOrchestrator({ db, events, skills, log }) {
         'Пиши по-русски, коротко и конкретно.',
         extra || '',
       ].join('\n') },
-      { type: 'text', text: `<pm_skill>\n${pm}\n</pm_skill>`, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: `<pm_skill>\n${pm}\n</pm_skill>\n\n${NORMS}`, cache_control: { type: 'ephemeral' } },
     ];
   }
 
   function agentSystem(agent) {
     const s = skills.get(agent.id).content;
     return [
-      { type: 'text', text: `<skill name="${agent.skill}">\n${s}\n</skill>`, cache_control: { type: 'ephemeral' } },
+      { type: 'text', text: `<skill name="${agent.skill}">\n${s}\n</skill>\n\n${PIPELINE_RULES}\n\n${NORMS}`, cache_control: { type: 'ephemeral' } },
       { type: 'text', text: [
         `Ты — ${agent.name} (${agent.short}) в команде Agent Studio проекта Milliy 3.0 (мобильный банк НБУ). Роль: ${agent.role}.`,
         'Работаешь по своему скиллу выше. Поручения ставит оркестратор JARVIS; результат он принимает по критериям приёмки.',
@@ -231,7 +232,6 @@ function createOrchestrator({ db, events, skills, log }) {
         '- Пиши по-русски. Результат — готовый к использованию артефакт в Markdown, без вступлений о том, что ты собираешься сделать.',
         `- ${MASK_NOTE}`,
         '- Не выдумывай факты об интеграциях, кодах ошибок платёжных систем, регуляторике и сроках: допущения выноси в раздел «Допущения и открытые вопросы» в конце.',
-        '- Не задавай вопросов и не жди ответа — работай с тем, что есть.',
         agent.extra ? `- ${agent.extra}` : '',
       ].filter(Boolean).join('\n') },
     ];

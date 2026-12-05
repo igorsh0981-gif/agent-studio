@@ -8,6 +8,8 @@ const PORT = Number(process.env.MOCK_PORT) || 4010;
 const DELAY = Number(process.env.MOCK_DELAY_MS || 5);
 const reviewed = new Map();
 let calls = 0;
+// Последние запросы (для тестов): system и модель, не более 50
+const requests = [];
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,6 +58,8 @@ const server = http.createServer(async (req, res) => {
   for await (const c of req) raw += c;
   const body = JSON.parse(raw);
   calls++;
+  requests.push({ model: body.model, system: systemText(body), maxTokens: body.max_tokens });
+  if (requests.length > 50) requests.shift();
   if (process.env.MOCK_FAIL_EVERY && calls % Number(process.env.MOCK_FAIL_EVERY) === 0) { res.writeHead(529); return res.end('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'); }
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   const usage = { input_tokens: 1200, output_tokens: 0, cache_read_input_tokens: 800, cache_creation_input_tokens: 0 };
@@ -88,4 +92,4 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) server.listen(PORT, '127.0.0.1', () => console.log(`mock anthropic on http://127.0.0.1:${PORT}`));
-module.exports = { server };
+module.exports = { server, requests };

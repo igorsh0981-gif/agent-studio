@@ -13,7 +13,7 @@ process.env.MOCK_REWORK = '1';
 process.env.MOCK_CR_REJECT = '1';
 process.env.MOCK_DELAY_MS = '0';
 
-const { server: mock } = require('../scripts/mock-anthropic');
+const { server: mock, requests: mockRequests } = require('../scripts/mock-anthropic');
 const { buildApp } = require('../server/index');
 
 let app;
@@ -202,6 +202,23 @@ test('прогон: план → утверждение паролем → до�
   const kinds = done.artifacts.map((a) => a.kind);
   assert.ok(kinds.includes('yaml'));
   assert.ok(done.artifacts.some((a) => a.key === 'summary'));
+});
+
+test('скиллы: агентам уходят правила пайплайна и действующие нормы, JARVIS — нормы', async () => {
+  const { PIPELINE_RULES, NORMS } = require('../server/norms');
+  const agentReq = mockRequests.filter((x) => /в команде Agent Studio/.test(x.system));
+  assert.ok(agentReq.length >= 3, 'есть запросы агентов');
+  for (const x of agentReq) {
+    assert.ok(x.system.includes(PIPELINE_RULES), 'правила пайплайна в system агента');
+    assert.ok(x.system.includes(NORMS), 'нормы в system агента');
+  }
+  const jarvis = mockRequests.filter((x) => /Ты — JARVIS, оркестратор/.test(x.system));
+  assert.ok(jarvis.length >= 1 && jarvis.every((x) => x.system.includes(NORMS)));
+  const sa = agentReq.find((x) => /Системный аналитик \(SA\)/.test(x.system));
+  assert.equal(sa.maxTokens, 20000);
+  const doc = agentReq.find((x) => /Документовед \(DOC\)/.test(x.system));
+  assert.ok(doc, 'шаг DOC выполнялся');
+  assert.equal(doc.model, require('../server/config').models.sonnet, 'DOC работает на sonnet');
 });
 
 test('второй слой маскирования: телефон не ушёл в API, клиентский токен сохранён', async () => {

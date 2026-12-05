@@ -58,7 +58,7 @@ async function buildApp(opts = {}) {
   };
 
   const events = createEvents(db, { perUser: config.limits.maxSsePerUser, total: config.limits.maxSseTotal });
-  const skills = createSkills(db, log);
+  const skills = createSkills(db, log, { dataDir });
   const auth = createAuth({ db, log, audit, onRevoke: () => events.recheckAll(), onSecurityEvent: (e) => events.bus.emit('security:event', e) });
   const orch = createOrchestrator({ db, events, skills, log });
   const telegram = opts.telegram === false ? null : loadTelegram(log);
