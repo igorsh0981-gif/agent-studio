@@ -234,9 +234,9 @@ describe('init', () => {
     assert.deepEqual(stub.calls.map((c) => c.method), ['getMe', 'setWebhook', 'setChatMenuButton']);
     assert.ok(stub.calls.every((c) => c.token === BOT_TOKEN));
     const hook = stub.of('setWebhook')[0].body;
-    assert.equal(hook.url, `${ORIGIN}/tg/webhook/${SECRET}`);
+    assert.equal(hook.url, `${ORIGIN}/tg/webhook`);
     assert.equal(hook.secret_token, SECRET);
-    assert.deepEqual(hook.allowed_updates, ['message']);
+    assert.deepEqual(hook.allowed_updates, ['message', 'callback_query']);
     assert.deepEqual(stub.of('setChatMenuButton')[0].body, {
       menu_button: { type: 'web_app', text: 'Студия', web_app: { url: `${ORIGIN}/tg/` } },
     });

@@ -9,7 +9,7 @@ function canWrite(user, run) {
   return run && (run.user_id === user.id || user.role === 'admin');
 }
 
-async function runRoutes(app, { db, auth, orch, events, telegram, config, audit, importLegacy }) {
+async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = () => null, config, audit, importLegacy }) {
   const { requireUser } = auth;
   const getRun = (id) => (typeof id === 'string' && id.length <= 64 ? db.prepare('SELECT * FROM runs WHERE id = ?').get(id) : null);
   const notFound = (reply) => sendError(reply, 404, 'not_found', 'Прогон не найден');
@@ -37,7 +37,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
   app.post('/api/runs', { preHandler: [requireUser, noViewer], config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const run = orch.create(request.user, request.body || {});
-      audit(request.user.id, 'run.created', run.id, { mode: run.mode, depth: run.depth }, request.ip);
+      audit(request.user.id, 'run.created', run.id, { mode: run.mode, depth: run.depth }, request.clientIp);
       return { run: orch.publicRun(run) };
     } catch (e) { return handle(reply, e); }
   });
@@ -51,10 +51,22 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
     return { run: orch.publicRun(run), steps, artifacts };
   });
 
-  app.get('/api/runs/:id/events', { preHandler: requireUser, config: { rateLimit: false } }, async (request, reply) => {
+  const qSessUser = db.prepare(`SELECT u.*, s.expires_at s_expires, s.last_seen_at s_seen FROM sessions s
+    JOIN users u ON u.id = s.user_id WHERE s.id_hash = ?`);
+  app.get('/api/runs/:id/events', { preHandler: requireUser, config: { rateLimit: { max: 60, timeWindow: '1 minute' } } }, async (request, reply) => {
     const run = getRun(request.params.id);
     if (!canRead(request.user, run)) return notFound(reply);
-    events.subscribe(request, reply, run.id);
+    if (!events.canSubscribe(request.user.id)) return sendError(reply, 429, 'rate_limited', 'Открыто слишком много вкладок с прогонами — закройте лишние');
+    const hash = request.sessionHash;
+    const runId = run.id;
+    // право читать перепроверяется каждые 20 с и при выходе/отключении/смене видимости
+    const check = () => {
+      const u = qSessUser.get(hash);
+      const t = Date.now();
+      if (!u || u.status !== 'active' || Date.parse(u.s_expires) < t || Date.parse(u.s_seen) + config.session.idleMs < t) return false;
+      return !!canRead(u, getRun(runId));
+    };
+    events.subscribe(request, reply, runId, { userId: request.user.id, check });
   });
 
   app.post('/api/runs/:id/approve', { preHandler: [requireUser, noViewer] }, async (request, reply) => {
@@ -63,17 +75,31 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
     const body = request.body || {};
     const via = body.via === 'telegram' ? 'telegram' : 'web';
     if (via === 'telegram') {
-      if (request.session.via !== 'telegram' || !telegram || !telegram.validateInitData) return sendError(reply, 403, 'forbidden', 'Подтверждение через Telegram доступно только в Mini App');
+      // Из Mini App план не утверждается сразу: бот присылает в чат одноразовую кнопку,
+      // и утверждение происходит по её нажатию (callback_query от серверов Telegram).
+      if (request.session.via !== 'telegram' || !telegram || !telegram.validateInitData || !telegram.requestApproval) return sendError(reply, 403, 'forbidden', 'Подтверждение через Telegram доступно только в Mini App');
       const v = telegram.validateInitData(String(body.initData || ''), config.telegram.botToken, 3600);
       const link = v.ok && db.prepare('SELECT * FROM telegram_links WHERE user_id = ?').get(request.user.id);
       if (!v.ok || !link || Number(link.tg_user_id) !== Number(v.user.id)) return sendError(reply, 403, 'forbidden', 'Подтверждение Telegram не прошло проверку — откройте Mini App заново');
+      if (run.status !== 'awaiting_approval') return sendError(reply, 409, 'conflict', 'План уже не ждёт утверждения');
+      const removeSteps = Array.isArray(body.removeSteps) ? body.removeSteps.map(String).slice(0, 20) : [];
+      try { orch.checkApproval(run.id, removeSteps); } catch (e) { return handle(reply, e); }
+      try {
+        const r = await telegram.requestApproval(telegramCtx(), { run, userId: request.user.id, removeSteps });
+        if (!r.ok) return sendError(reply, 503, 'internal', r.reason);
+      } catch (e) {
+        request.log.warn({ err: e.message }, 'telegram approval request failed');
+        return sendError(reply, 502, 'internal', 'Telegram не принял сообщение — попробуйте ещё раз');
+      }
+      audit(request.user.id, 'run.approval_requested', run.id, { via: 'telegram', removed: removeSteps }, request.clientIp);
+      return reply.code(202).send({ pending: 'telegram_confirm', message: 'Подтвердите утверждение кнопкой в чате с ботом', run: orch.publicRun(run) });
     } else {
       const s = await auth.checkStepup(request);
       if (!s.ok) return reply.code(403).send({ error: { code: 'stepup_required', message: s.message, method: s.needPassword ? 'password' : 'passkey' } });
     }
     try {
       const updated = await orch.approve(run.id, { userId: request.user.id, via, removeSteps: body.removeSteps });
-      audit(request.user.id, 'run.approved', run.id, { via, removed: body.removeSteps || [] }, request.ip);
+      audit(request.user.id, 'run.approved', run.id, { via, removed: body.removeSteps || [] }, request.clientIp);
       return { run: orch.publicRun(updated) };
     } catch (e) { return handle(reply, e); }
   });
@@ -84,7 +110,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
       if (!canWrite(request.user, run)) return notFound(reply);
       try {
         const r = action === 'replan' ? orch.replan(run.id, (request.body || {}).feedback) : orch[action](run.id);
-        audit(request.user.id, `run.${action}`, run.id, {}, request.ip);
+        audit(request.user.id, `run.${action}`, run.id, {}, request.clientIp);
         return { run: orch.publicRun(r) };
       } catch (e) { return handle(reply, e); }
     });
@@ -95,7 +121,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
     if (!canWrite(request.user, run)) return notFound(reply);
     try {
       const r = orch.rerun(run.id, request.params.stepId, (request.body || {}).note);
-      audit(request.user.id, 'run.rerun_step', run.id, { stepId: request.params.stepId }, request.ip);
+      audit(request.user.id, 'run.rerun_step', run.id, { stepId: request.params.stepId }, request.clientIp);
       return { run: orch.publicRun(r) };
     } catch (e) { return handle(reply, e); }
   });
@@ -106,6 +132,8 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
     const v = (request.body || {}).visibility;
     if (!['private', 'team'].includes(v)) return sendError(reply, 400, 'validation', 'Видимость: private или team');
     db.prepare('UPDATE runs SET visibility = ? WHERE id = ?').run(v, run.id);
+    if (v !== run.visibility) audit(request.user.id, 'run.visibility', run.id, { from: run.visibility, to: v }, request.clientIp);
+    if (v === 'private') events.recheckAll(); // закрыть потоки коллег, у которых пропал доступ
     return { run: orch.publicRun(getRun(run.id)) };
   });
 
@@ -114,7 +142,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
     if (!canWrite(request.user, run)) return notFound(reply);
     if (['planning', 'running'].includes(run.status)) return sendError(reply, 409, 'conflict', 'Сначала остановите прогон');
     db.prepare('DELETE FROM runs WHERE id = ?').run(run.id);
-    audit(request.user.id, 'run.deleted', run.id, { title: run.title }, request.ip);
+    audit(request.user.id, 'run.deleted', run.id, { title: run.title }, request.clientIp);
     return { ok: true };
   });
 
@@ -146,7 +174,8 @@ async function runRoutes(app, { db, auth, orch, events, telegram, config, audit,
   app.get('/proto/:id', { preHandler: requireUser }, async (request, reply) => {
     const a = artifactForUser(request.user, request.params.id);
     if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
-    reply.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob:; media-src data: blob:; frame-ancestors 'self'");
+    // form-action 'none' и base-uri 'none': прототип (код от модели) не может отправить данные формой
+    reply.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'");
     reply.header('X-Frame-Options', 'SAMEORIGIN');
     reply.header('Cache-Control', 'no-store');
     return reply.type('text/html; charset=utf-8').send(a.content);

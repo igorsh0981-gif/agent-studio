@@ -20,6 +20,9 @@ let app;
 const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
 const legacyFile = path.join(dataDir, 'sessions.json');
 
+// Окно свежего входа (5 минут без повторного подтверждения) закрываем, чтобы проверить step-up
+function expireStepup() { app.studio.db.prepare('UPDATE sessions SET stepup_until = NULL').run(); }
+
 function jar() {
   const cookies = {};
   let csrf = null;
@@ -104,7 +107,7 @@ test('CSRF обязателен на изменяющих запросах', asy
   assert.equal(r.json.error.code, 'csrf');
 });
 
-test('вход: неверный пароль → 401, блокировка после 10 неудач', async () => {
+test('вход: неверный пароль → 401, блокировка после 10 неудач с одного адреса', async () => {
   const j = jar();
   let r = await j.req('POST', '/api/auth/login', { email: 'nobody@nbu.uz', password: 'x' });
   assert.equal(r.status, 401);
@@ -112,15 +115,52 @@ test('вход: неверный пароль → 401, блокировка по
   const inv = await admin.req('POST', '/api/admin/invites', { email: 'lock@nbu.uz', role: 'viewer', password: PASS });
   const token = inv.json.link.split('#invite=')[1];
   await jar().req('POST', `/api/invites/${token}/accept`, { name: 'Лок', password: PASS });
-  let last;
-  for (let i = 0; i < 10; i++) last = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'lock@nbu.uz', password: 'wrong-password-123' }, remoteAddress: `10.0.0.${i}` });
-  r = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'lock@nbu.uz', password: PASS }, remoteAddress: '10.0.1.1' });
+  const login = (email, password, ip) => app.inject({ method: 'POST', url: '/api/auth/login', payload: { email, password }, remoteAddress: ip });
+  for (let i = 0; i < 10; i++) assert.equal((await login('lock@nbu.uz', 'wrong-password-123', '10.0.0.1')).statusCode, 401);
+  // 11-я попытка с того же адреса блокируется даже с верным паролем (423 — блокировка, 429 — лимит частоты)
+  assert.ok([423, 429].includes((await login('lock@nbu.uz', PASS, '10.0.0.1')).statusCode));
+  // с другого адреса владелец входит (блокировка по паре e-mail + адрес, не DoS всего аккаунта)
+  assert.equal((await login('LOCK@nbu.uz', PASS, '10.0.0.2')).statusCode, 200);
+  // для несуществующего адреса ответ такой же — существование учётной записи не раскрывается
+  for (let i = 0; i < 10; i++) assert.equal((await login('ghost@nbu.uz', 'wrong-password-123', '10.0.0.3')).statusCode, 401);
+  const ghost = await login('ghost@nbu.uz', 'wrong-password-123', '10.0.0.3');
+  assert.ok([423, 429].includes(ghost.statusCode));
+  // сброс лимита частоты не снимает блокировку пары: тот же ответ, что и для существующего адреса
+  if (ghost.statusCode === 423) assert.match(ghost.json().error.message, /временно заблокирован/);
+});
+
+test('вход: параллельные неверные пароли не обходят счётчик (ревью 🔴2)', async () => {
+  const rs = await Promise.all(Array.from({ length: 30 }, () =>
+    app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'race@nbu.uz', password: 'wrong-password-123' }, remoteAddress: '10.0.9.9' })));
+  const codes = rs.map((r) => r.statusCode);
+  assert.ok(codes.filter((c) => c === 401).length <= 10, `проверок пароля больше 10: ${codes.join(',')}`);
+  assert.ok(codes.some((c) => c === 423 || c === 429));
+});
+
+test('вход: X-Forwarded-For не подменяет адрес клиента (ревью 🔴2)', async () => {
+  let blocked = 0;
+  for (let i = 0; i < 12; i++) {
+    const r = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'xff@nbu.uz', password: 'wrong-password-123' },
+      remoteAddress: '10.0.7.7', headers: { 'x-forwarded-for': `203.0.113.${i}` } });
+    if (r.statusCode === 423 || r.statusCode === 429) blocked++;
+  }
+  assert.ok(blocked >= 2);
+});
+
+test('вход: распределённый подбор по одному e-mail блокирует вход паролем со всех адресов', async () => {
+  for (let i = 0; i < 50; i++) {
+    await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'dist@nbu.uz', password: 'wrong-password-123' }, remoteAddress: `10.1.${i}.1` });
+  }
+  const r = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'dist@nbu.uz', password: 'wrong-password-123' }, remoteAddress: '10.2.0.1' });
   assert.equal(r.statusCode, 423);
-  void last;
 });
 
 test('приглашение из кабинета → регистрация участника; повтор ссылки не работает', async () => {
-  let r = await admin.req('POST', '/api/admin/invites', { email: 'member@nbu.uz', role: 'member', monthlyBudgetUsd: 10 });
+  // сразу после входа подтверждать не нужно (свежая аутентификация)
+  let r = await admin.req('GET', '/api/admin/settings');
+  assert.equal(r.status, 200);
+  expireStepup();
+  r = await admin.req('POST', '/api/admin/invites', { email: 'member@nbu.uz', role: 'member', monthlyBudgetUsd: 10 });
   assert.equal(r.status, 403, 'без подтверждения паролем — stepup');
   assert.equal(r.json.error.code, 'stepup_required');
   r = await admin.req('POST', '/api/admin/invites', { email: 'member@nbu.uz', role: 'member', monthlyBudgetUsd: 10, password: PASS });
@@ -145,6 +185,7 @@ test('прогон: план → утверждение паролем → до�
   const run = await waitFor(async () => { const x = await member.req('GET', `/api/runs/${runId}`); return x.json.run.status === 'awaiting_approval' && x.json.run; });
   assert.ok(run.plan.steps.length >= 5);
   assert.ok(run.estimate.highUsd > 0);
+  expireStepup();
   r = await member.req('POST', `/api/runs/${runId}/approve`, { via: 'web' });
   assert.equal(r.status, 403);
   assert.equal(r.json.error.method, 'password');

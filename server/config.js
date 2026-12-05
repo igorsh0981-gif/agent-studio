@@ -9,6 +9,8 @@ const origin = env.ORIGIN || (publicDomain ? `https://${publicDomain}` : `http:/
 
 module.exports = {
   isProd,
+  // Railway edge задаёт X-Real-IP с адресом клиента; X-Forwarded-For клиент может подделать — ему не доверяем
+  trustRealIp: !!env.RAILWAY_ENVIRONMENT || env.TRUST_X_REAL_IP === '1',
   port,
   origin,
   rpId: env.RP_ID || (publicDomain || 'localhost'),
@@ -47,5 +49,9 @@ module.exports = {
     maxTaskChars: 20000,
     maxUpstreamChars: 60000,
     defaultUserBudgetUsd: 50,
+    maxActiveRunsPerUser: Number(env.MAX_ACTIVE_RUNS_PER_USER || 3),
+    maxActiveRunsTotal: Number(env.MAX_ACTIVE_RUNS_TOTAL || 12),
+    maxSsePerUser: 8,
+    maxSseTotal: 300,
   },
 };

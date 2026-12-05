@@ -192,6 +192,53 @@ const MIGRATIONS = [
     DELETE FROM sessions WHERE user_id = OLD.user_id AND via = 'telegram';
   END;
   `,
+  // 3 — счётчики неудачных входов по e-mail и по паре e-mail+IP, независимо от существования учётной записи
+  `
+  CREATE TABLE login_attempts (
+    key TEXT PRIMARY KEY,
+    fails INTEGER NOT NULL DEFAULT 0,
+    window_start TEXT NOT NULL,
+    locked_until TEXT
+  );
+  `,
+  // 4 — утверждение плана из Telegram: одноразовая кнопка в чате бота (callback_query приходит от серверов Telegram)
+  `
+  CREATE TABLE tg_approvals (
+    nonce_hash TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    plan_hash TEXT NOT NULL,
+    remove_steps TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT NOT NULL,
+    used_at TEXT
+  );
+  CREATE INDEX tg_approvals_run ON tg_approvals(run_id);
+  `,
+  // 5 — деньги в целых микродолларах (старые REAL-колонки остаются только для истории)
+  `
+  ALTER TABLE users ADD COLUMN monthly_budget_micro INTEGER NOT NULL DEFAULT 50000000;
+  UPDATE users SET monthly_budget_micro = CAST(ROUND(monthly_budget_usd * 1000000) AS INTEGER);
+  ALTER TABLE invites ADD COLUMN monthly_budget_micro INTEGER;
+  UPDATE invites SET monthly_budget_micro = CASE WHEN monthly_budget_usd IS NULL THEN NULL ELSE CAST(ROUND(monthly_budget_usd * 1000000) AS INTEGER) END;
+  ALTER TABLE runs ADD COLUMN cost_micro INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE runs ADD COLUMN estimate_low_micro INTEGER;
+  ALTER TABLE runs ADD COLUMN estimate_high_micro INTEGER;
+  UPDATE runs SET cost_micro = CAST(ROUND(cost_usd * 1000000) AS INTEGER),
+    estimate_low_micro = CASE WHEN estimate_low IS NULL THEN NULL ELSE CAST(ROUND(estimate_low * 1000000) AS INTEGER) END,
+    estimate_high_micro = CASE WHEN estimate_high IS NULL THEN NULL ELSE CAST(ROUND(estimate_high * 1000000) AS INTEGER) END;
+  ALTER TABLE steps ADD COLUMN cost_micro INTEGER NOT NULL DEFAULT 0;
+  UPDATE steps SET cost_micro = CAST(ROUND(cost_usd * 1000000) AS INTEGER);
+  ALTER TABLE usage ADD COLUMN cost_micro INTEGER NOT NULL DEFAULT 0;
+  UPDATE usage SET cost_micro = CAST(ROUND(cost_usd * 1000000) AS INTEGER);
+  UPDATE settings SET key = 'globalMonthlyBudgetMicro', value = CAST(ROUND(CAST(value AS REAL) * 1000000) AS INTEGER)
+    WHERE key = 'globalMonthlyBudgetUsd' AND value != 'null';
+  DELETE FROM settings WHERE key = 'globalMonthlyBudgetUsd';
+  UPDATE settings SET key = 'defaultUserBudgetMicro', value = CAST(ROUND(CAST(value AS REAL) * 1000000) AS INTEGER)
+    WHERE key = 'defaultUserBudgetUsd' AND value != 'null';
+  DELETE FROM settings WHERE key = 'defaultUserBudgetUsd';
+  CREATE INDEX IF NOT EXISTS runs_user_status ON runs(user_id, status);
+  `,
 ];
 
 function open(dataDir) {

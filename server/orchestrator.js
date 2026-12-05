@@ -1,8 +1,8 @@
 'use strict';
 const config = require('./config');
 const llm = require('./llm');
-const { AGENTS, byId, modelFor, costUsd } = require('./agents');
-const { now, uuid, json, monthKey, round6, HttpError } = require('./util');
+const { AGENTS, byId, modelFor, costMicro } = require('./agents');
+const { now, uuid, json, monthKey, HttpError, fromMicro } = require('./util');
 const { getSetting } = require('./db');
 
 const MAX_ROUNDS = { quick: 1, standard: 2, full: 3 }; // всего попыток на шаг
@@ -65,8 +65,15 @@ function createOrchestrator({ db, events, skills, log }) {
     steps: db.prepare('SELECT * FROM steps WHERE run_id = ? ORDER BY idx'),
     step: db.prepare('SELECT * FROM steps WHERE id = ?'),
     user: db.prepare('SELECT * FROM users WHERE id = ?'),
-    spent: db.prepare('SELECT COALESCE(SUM(cost_usd),0) s FROM usage WHERE user_id = ? AND month = ?'),
-    spentAll: db.prepare('SELECT COALESCE(SUM(cost_usd),0) s FROM usage WHERE month = ?'),
+    spent: db.prepare('SELECT COALESCE(SUM(cost_micro),0) s FROM usage WHERE user_id = ? AND month = ?'),
+    spentAll: db.prepare('SELECT COALESCE(SUM(cost_micro),0) s FROM usage WHERE month = ?'),
+    // резерв: недоизрасходованная оценка активных прогонов (бюджет «занят» с момента утверждения)
+    reserved: db.prepare(`SELECT COALESCE(SUM(MAX(0, COALESCE(estimate_high_micro,0) - cost_micro)),0) s FROM runs
+      WHERE user_id = ? AND status = 'running' AND id != ?`),
+    reservedAll: db.prepare(`SELECT COALESCE(SUM(MAX(0, COALESCE(estimate_high_micro,0) - cost_micro)),0) s FROM runs
+      WHERE status = 'running' AND id != ?`),
+    activeByUser: db.prepare("SELECT COUNT(*) n FROM runs WHERE user_id = ? AND status IN ('planning','running')"),
+    activeAll: db.prepare("SELECT COUNT(*) n FROM runs WHERE status IN ('planning','running')"),
   };
 
   // ── Представление ──────────────────────────────────────────────────────────
@@ -74,8 +81,8 @@ function createOrchestrator({ db, events, skills, log }) {
     const owner = q.user.get(r.user_id);
     const out = {
       id: r.id, title: r.title, task: r.task, mode: r.mode, depth: r.depth, agents: json(r.agents),
-      visibility: r.visibility, status: r.status, costUsd: round6(r.cost_usd),
-      estimate: r.estimate_low != null ? { lowUsd: r.estimate_low, highUsd: r.estimate_high } : null,
+      visibility: r.visibility, status: r.status, costUsd: fromMicro(r.cost_micro),
+      estimate: r.estimate_low_micro != null ? { lowUsd: fromMicro(r.estimate_low_micro), highUsd: fromMicro(r.estimate_high_micro) } : null,
       owner: owner ? { id: owner.id, name: owner.name } : null,
       createdAt: r.created_at, updatedAt: r.updated_at, approvedAt: r.approved_at, approvedVia: r.approved_via,
       finishedAt: r.finished_at, error: r.error, legacy: !!r.legacy,
@@ -87,7 +94,7 @@ function createOrchestrator({ db, events, skills, log }) {
     return {
       id: s.id, runId: s.run_id, planId: s.plan_id, idx: s.idx, agent: s.agent, title: s.title, status: s.status,
       round: s.round, model: s.model, dependsOn: json(s.depends_on, []), criteria: json(s.criteria, []),
-      costUsd: round6(s.cost_usd), tokensIn: s.tokens_in, tokensOut: s.tokens_out, review: json(s.review),
+      costUsd: fromMicro(s.cost_micro), tokensIn: s.tokens_in, tokensOut: s.tokens_out, review: json(s.review),
       startedAt: s.started_at, finishedAt: s.finished_at,
     };
   }
@@ -108,40 +115,87 @@ function createOrchestrator({ db, events, skills, log }) {
   const logEv = (runId, text, level = 'info', agent) => events.emit(runId, 'log', { text, level, agent });
 
   // ── Бюджет и учёт ──────────────────────────────────────────────────────────
-  function budgetLeft(userId) {
+  /**
+   * Остаток бюджета в микродолларах: лимит − израсходовано в месяце − резерв активных прогонов.
+   * @param {string} [excludeRunId] прогон, чей резерв не учитывать (его же сейчас и утверждаем)
+   */
+  function budgetLeftMicro(userId, excludeRunId = '') {
     const u = q.user.get(userId);
-    const userLeft = u.monthly_budget_usd - q.spent.get(userId, monthKey()).s;
-    const global = getSetting(db, 'globalMonthlyBudgetUsd', null);
-    const globalLeft = global == null ? Infinity : global - q.spentAll.get(monthKey()).s;
+    const m = monthKey();
+    const userLeft = u.monthly_budget_micro - q.spent.get(userId, m).s - q.reserved.get(userId, excludeRunId).s;
+    const global = getSetting(db, 'globalMonthlyBudgetMicro', null);
+    const globalLeft = global == null ? Infinity : global - q.spentAll.get(m).s - q.reservedAll.get(excludeRunId).s;
     return Math.min(userLeft, globalLeft);
   }
+  const budgetLeft = (userId, excludeRunId) => fromMicro(budgetLeftMicro(userId, excludeRunId));
+  // оценка одного вызова планирования (Opus): нужна свободная сумма хотя бы на него
+  const PLAN_RESERVE_MICRO = 12000 * config.prices.opus.in + 4000 * config.prices.opus.out;
+  /** Ограничение числа одновременно активных прогонов (планирование + исполнение) */
+  function requireRunSlot(userId, excludeRunId = '') {
+    const mine = q.activeByUser.get(userId).n - (excludeRunId && ['planning', 'running'].includes((q.run.get(excludeRunId) || {}).status) ? 1 : 0);
+    if (mine >= config.limits.maxActiveRunsPerUser) {
+      throw new HttpError(429, 'rate_limited', `Одновременно можно вести не больше ${config.limits.maxActiveRunsPerUser} прогонов — дождитесь завершения или остановите один из них`);
+    }
+    if (q.activeAll.get().n >= config.limits.maxActiveRunsTotal) {
+      throw new HttpError(429, 'rate_limited', 'Студия сейчас загружена другими прогонами — попробуйте через несколько минут');
+    }
+  }
+  /** Текст ошибки для пользователя: свои сообщения — как есть, внутренние — без подробностей. */
+  function userMessage(e) {
+    if (e instanceof HttpError || (e && e.expose)) return e.message;
+    return 'внутренняя ошибка сервера';
+  }
+  function requirePlanningBudget(userId, runId) {
+    if (budgetLeftMicro(userId, runId) < PLAN_RESERVE_MICRO) {
+      throw new HttpError(402, 'budget_exceeded', 'Бюджет месяца исчерпан или занят активными прогонами — обратитесь к администратору');
+    }
+  }
   function recordUsage(run, stepId, model, usage) {
-    const cost = costUsd(model, usage);
-    db.prepare(`INSERT INTO usage(user_id, run_id, step_id, model, tokens_in, tokens_out, cache_read, cache_write, cost_usd, month, ts)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(run.user_id, run.id, stepId, model,
+    const cost = costMicro(model, usage);
+    db.prepare(`INSERT INTO usage(user_id, run_id, step_id, model, tokens_in, tokens_out, cache_read, cache_write, cost_usd, cost_micro, month, ts)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`).run(run.user_id, run.id, stepId, model,
       (usage.input_tokens || 0) + (usage.cache_read_input_tokens || 0) + (usage.cache_creation_input_tokens || 0),
-      usage.output_tokens || 0, usage.cache_read_input_tokens || 0, usage.cache_creation_input_tokens || 0, cost, monthKey(), now());
-    db.prepare('UPDATE runs SET cost_usd = cost_usd + ? WHERE id = ?').run(cost, run.id);
-    if (stepId) db.prepare('UPDATE steps SET cost_usd = cost_usd + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ? WHERE id = ?')
+      usage.output_tokens || 0, usage.cache_read_input_tokens || 0, usage.cache_creation_input_tokens || 0, fromMicro(cost), cost, monthKey(), now());
+    db.prepare('UPDATE runs SET cost_micro = cost_micro + ? WHERE id = ?').run(cost, run.id);
+    if (stepId) db.prepare('UPDATE steps SET cost_micro = cost_micro + ?, tokens_in = tokens_in + ?, tokens_out = tokens_out + ? WHERE id = ?')
       .run(cost, usage.input_tokens || 0, usage.output_tokens || 0, stepId);
-    const runCost = q.run.get(run.id).cost_usd;
-    events.emit(run.id, 'cost', { runCostUsd: round6(runCost), stepId: stepId || null, stepCostUsd: round6(cost) });
+    const runCost = q.run.get(run.id).cost_micro;
+    events.emit(run.id, 'cost', { runCostUsd: fromMicro(runCost), stepId: stepId || null, stepCostUsd: fromMicro(cost) });
     return cost;
   }
+  /** Вызов модели с учётом расходов, в том числе частичных — при ошибке и остановке. */
+  async function callLLM(run, stepId, params) {
+    try {
+      const r = await llm.call(params);
+      recordUsage(run, stepId, params.model, r.usage);
+      return r;
+    } catch (e) {
+      if (e && e.partialUsage) {
+        try { recordUsage(run, stepId, params.model, e.partialUsage); } catch (err) { log.warn({ err: err.message }, 'partial usage not recorded'); }
+      }
+      throw e;
+    }
+  }
 
-  function estimate(plan, depth) {
-    let point = 0;
+  /** Оценка стоимости плана в микродолларах (цена за 1 млн токенов = микродолларов за токен). */
+  function estimateMicro(plan, depth) {
+    const rounds4 = depth === 'quick' ? 4 : depth === 'standard' ? 5 : 6; // раунды × 4: 1; 1,25; 1,5
+    let point4 = 0;
     for (const s of plan.steps) {
       const p = config.prices[byId[s.agent].tier];
       const inTok = 14000 + 4000 * (s.dependsOn || []).length;
       const outTok = OUT_EST[s.agent] || 6000;
-      const rounds = depth === 'quick' ? 1 : depth === 'standard' ? 1.25 : 1.5;
-      point += ((inTok * p.in + outTok * p.out) / 1e6) * rounds;
-      if (depth !== 'quick') point += (6000 * config.prices.opus.in + 600 * config.prices.opus.out) / 1e6 * rounds;
+      point4 += Math.round(inTok * p.in + outTok * p.out) * rounds4;
+      if (depth !== 'quick') point4 += Math.round(6000 * config.prices.opus.in + 600 * config.prices.opus.out) * rounds4;
     }
-    point += (8000 * config.prices.sonnet.in + 1500 * config.prices.sonnet.out) / 1e6; // итоговое резюме
-    const r = (v) => Math.round(v * 100) / 100;
-    return { lowUsd: r(point * 0.7), highUsd: r(point * 1.4 + 0.01) };
+    point4 += Math.round(8000 * config.prices.sonnet.in + 1500 * config.prices.sonnet.out) * 4; // итоговое резюме
+    const cent = 10000;
+    const toCents = (x) => Math.floor(x / cent + 0.5) * cent; // HALF_UP до цента
+    return { lowMicro: toCents((point4 * 7) / 40), highMicro: toCents((point4 * 14) / 40) + cent };
+  }
+  function estimate(plan, depth) {
+    const e = estimateMicro(plan, depth);
+    return { lowUsd: fromMicro(e.lowMicro), highUsd: fromMicro(e.highMicro), lowMicro: e.lowMicro, highMicro: e.highMicro };
   }
 
   // ── Промпты ───────────────────────────────────────────────────────────────
@@ -248,36 +302,45 @@ function createOrchestrator({ db, events, skills, log }) {
         ].filter(Boolean).join('\n\n');
         const ctrl = new AbortController();
         st.controllers.add(ctrl);
-        const r = await llm.call({
+        const r = await callLLM(run, null, {
           model: config.models.opus, system: jarvisSystem(), maxTokens: 4000,
           messages: [{ role: 'user', content: user }],
           tools: [PLAN_TOOL], toolChoice: { type: 'tool', name: 'submit_plan' }, signal: ctrl.signal, log,
         }).finally(() => st.controllers.delete(ctrl));
-        recordUsage(run, null, config.models.opus, r.usage);
         p = validatePlan(r.toolInput, run);
       }
       if (st.stopping) return;
       const est = estimate(p, run.depth);
       const title = (p.title || run.title).slice(0, 100);
-      setRun(runId, { plan: JSON.stringify(p), estimate_low: est.lowUsd, estimate_high: est.highUsd, title, status: 'awaiting_approval' });
-      events.emit(runId, 'plan.ready', { plan: p, estimate: est, title });
+      setRun(runId, { plan: JSON.stringify(p), estimate_low_micro: est.lowMicro, estimate_high_micro: est.highMicro, title, status: 'awaiting_approval' });
+      events.emit(runId, 'plan.ready', { plan: p, estimate: { lowUsd: est.lowUsd, highUsd: est.highUsd }, title });
       events.emit(runId, 'run.status', { status: 'awaiting_approval' });
       const fresh = q.run.get(runId);
-      events.bus.emit('run:plan_ready', { run: publicRun(fresh), userId: fresh.user_id });
-      if (run.mode === 'single') await approve(runId, { userId: run.user_id, via: 'auto', removeSteps: [] });
+      if (run.mode === 'single') {
+        try {
+          await approve(runId, { userId: run.user_id, via: 'auto', removeSteps: [] });
+          return;
+        } catch (e) {
+          if (!(e instanceof HttpError)) throw e;
+          // бюджет или лимит прогонов: оставляем план ждать утверждения, а не роняем прогон
+          logEv(runId, e.message, 'warn', 'jarvis');
+        }
+      }
+      events.bus.emit('run:plan_ready', { run: publicRun(q.run.get(runId)), userId: fresh.user_id });
     } catch (e) {
       if (st.stopping) return;
       log.error({ err: e.message, runId }, 'planning failed');
-      setStatus(runId, 'failed', { error: `Не удалось составить план: ${e.message}`, finished_at: now() });
+      setStatus(runId, 'failed', { error: `Не удалось составить план: ${userMessage(e)}`, finished_at: now() });
       const fresh = q.run.get(runId);
       events.bus.emit('run:failed', { run: publicRun(fresh), userId: fresh.user_id });
     }
   }
 
   // ── Утверждение ───────────────────────────────────────────────────────────
-  async function approve(runId, { userId, via, removeSteps = [] }) {
+  /** Проверки утверждения без изменения состояния: статус, шаги, бюджет. */
+  function prepareApproval(runId, removeSteps = []) {
     const run = q.run.get(runId);
-    if (run.status !== 'awaiting_approval') throw new HttpError(409, 'conflict', 'План уже не ждёт утверждения');
+    if (!run || run.status !== 'awaiting_approval') throw new HttpError(409, 'conflict', 'План уже не ждёт утверждения');
     const p = json(run.plan);
     const remove = new Set(Array.isArray(removeSteps) ? removeSteps.map(String) : []);
     const steps = p.steps.filter((s) => !remove.has(s.id));
@@ -286,20 +349,28 @@ function createOrchestrator({ db, events, skills, log }) {
     for (const s of steps) s.dependsOn = s.dependsOn.filter((d) => ids.has(d));
     p.steps = steps;
     const est = estimate(p, run.depth);
-    if (via !== 'auto' && est.highUsd > budgetLeft(run.user_id)) {
-      throw new HttpError(402, 'budget_exceeded', `Оценка до $${est.highUsd.toFixed(2)} превышает остаток бюджета месяца ($${Math.max(0, budgetLeft(run.user_id)).toFixed(2)}). Попросите администратора увеличить бюджет или уберите шаги.`);
+    requireRunSlot(run.user_id, runId);
+    const left = budgetLeftMicro(run.user_id, runId);
+    if (est.highMicro > left) {
+      throw new HttpError(402, 'budget_exceeded', `Оценка до $${est.highUsd.toFixed(2)} превышает остаток бюджета месяца ($${fromMicro(Math.max(0, left)).toFixed(2)}) с учётом идущих прогонов. Попросите администратора увеличить бюджет или уберите шаги.`);
     }
+    return { run, p, steps, est };
+  }
+  function checkApproval(runId, removeSteps) { prepareApproval(runId, removeSteps); return true; }
+
+  async function approve(runId, { userId, via, removeSteps = [] }) {
+    const { p, steps, est } = prepareApproval(runId, removeSteps);
     db.transaction(() => {
       db.prepare('DELETE FROM steps WHERE run_id = ?').run(runId);
       const ins = db.prepare(`INSERT INTO steps(id, run_id, plan_id, idx, agent, title, instructions, depends_on, criteria, artifact_names, model)
         VALUES (?,?,?,?,?,?,?,?,?,?,?)`);
       steps.forEach((s, i) => ins.run(uuid(), runId, s.id, i, s.agent, s.title, s.instructions, JSON.stringify(s.dependsOn), JSON.stringify(s.criteria), JSON.stringify(s.artifacts || []), modelFor(s.agent)));
-      setRun(runId, { plan: JSON.stringify(p), estimate_low: est.lowUsd, estimate_high: est.highUsd, approved_at: now(), approved_by: userId, approved_via: via });
+      setRun(runId, { plan: JSON.stringify(p), estimate_low_micro: est.lowMicro, estimate_high_micro: est.highMicro, approved_at: now(), approved_by: userId, approved_via: via });
     })();
     setStatus(runId, 'running');
     logEv(runId, via === 'auto' ? 'Запускаю агента' : `План утверждён (${via === 'telegram' ? 'Telegram' : 'веб'}). Запускаю команду`, 'info', 'jarvis');
     for (const s of q.steps.all(runId)) events.emit(runId, 'step.status', { stepId: s.id, planId: s.plan_id, agent: s.agent, title: s.title, status: 'pending', round: 0 });
-    execute(runId);
+    execute(runId).catch((e) => log.error({ err: e.message, runId }, 'execute crashed'));
     return q.run.get(runId);
   }
 
@@ -376,7 +447,7 @@ function createOrchestrator({ db, events, skills, log }) {
     let prevOutput = null;
     for (let round = step.round + 1; round <= maxRounds; round++) {
       if (st.stopping) return;
-      if (budgetLeft(run.user_id) <= 0) {
+      if (budgetLeftMicro(run.user_id, runId) <= 0) {
         st.stopping = true;
         setStatus(runId, 'stopped', { error: 'Бюджет месяца исчерпан — прогон остановлен', finished_at: now() });
         logEv(runId, 'Бюджет месяца исчерпан. Остановил прогон', 'error', 'jarvis');
@@ -403,7 +474,7 @@ function createOrchestrator({ db, events, skills, log }) {
       const flush = () => { if (pending) { events.emit(runId, 'step.delta', { stepId, text: pending }); pending = ''; } timer = null; };
       let r;
       try {
-        r = await llm.call({
+        r = await callLLM(run, stepId, {
           model: step.model, system: agentSystem(agent), maxTokens: agent.maxTokens,
           messages: [{ role: 'user', content: userMsg }], signal: ctrl.signal, log,
           onDelta: (t) => { pending += t; if (!timer) timer = setTimeout(flush, 150); },
@@ -415,13 +486,13 @@ function createOrchestrator({ db, events, skills, log }) {
         if (st.stopping) return;
         setStep(stepId, { status: 'failed', finished_at: now() });
         events.emit(runId, 'step.status', { stepId, status: 'failed', round });
-        logEv(runId, `«${step.title}»: ошибка — ${e.message}`, 'error', step.agent);
+        log.warn({ err: e.message, runId, stepId }, 'step failed');
+        logEv(runId, `«${step.title}»: ошибка — ${userMessage(e)}`, 'error', step.agent);
         return;
       }
       if (timer) clearTimeout(timer);
       flush();
       st.controllers.delete(ctrl);
-      recordUsage(run, stepId, step.model, r.usage);
       const output = r.text + (r.stopReason === 'max_tokens' ? '\n\n> ⚠️ Ответ обрезан по лимиту длины.' : '');
       setStep(stepId, { output });
       events.emit(runId, 'step.output', { stepId, round, agent: step.agent, text: output });
@@ -440,8 +511,12 @@ function createOrchestrator({ db, events, skills, log }) {
       try {
         review = await reviewStep(run, q.step.get(stepId), output, round, maxRounds);
       } catch (e) {
-        review = { accepted: true, remarks: [], summary: `Приёмка не выполнена (${e.message}) — принято без проверки` };
+        // остановка во время приёмки — шаг не принимаем (он уже возвращён в «ожидает»)
+        if (st.stopping) return;
+        log.warn({ err: e.message, runId, stepId }, 'review failed');
+        review = { accepted: true, remarks: [], summary: `Приёмка не выполнена (${userMessage(e)}) — принято без проверки` };
       }
+      if (st.stopping) return;
       const last = round >= maxRounds;
       const accepted = review.accepted || last;
       const rv = { ...review, accepted, round, forced: !review.accepted && last };
@@ -465,7 +540,7 @@ function createOrchestrator({ db, events, skills, log }) {
     const st = state(run.id);
     st.controllers.add(ctrl);
     try {
-      const r = await llm.call({
+      const r = await callLLM(run, step.id, {
         model: config.models.opus, maxTokens: 1500, log, signal: ctrl.signal,
         system: jarvisSystem('Сейчас ты принимаешь работу агента. Будь требователен к сути, но не придирайся к стилю. Возвращай на доработку только при невыполненных критериях или фактических ошибках; замечания — конкретные и выполнимые.'),
         messages: [{ role: 'user', content: [
@@ -478,7 +553,6 @@ function createOrchestrator({ db, events, skills, log }) {
         ].join('\n\n') }],
         tools: [REVIEW_TOOL], toolChoice: { type: 'tool', name: 'review_step' },
       });
-      recordUsage(run, step.id, config.models.opus, r.usage);
       const t = r.toolInput || {};
       return { accepted: !!t.accepted, remarks: Array.isArray(t.remarks) ? t.remarks.map(String).slice(0, 10) : [], summary: String(t.summary || '') };
     } finally {
@@ -540,7 +614,7 @@ function createOrchestrator({ db, events, skills, log }) {
     let summary = '';
     if (!failed.length || steps.some((s) => s.status === 'accepted')) {
       try {
-        const r = await llm.call({
+        const r = await callLLM(run, null, {
           model: config.models.sonnet, maxTokens: 2000, log, system: jarvisSystem(),
           messages: [{ role: 'user', content: [
             `Задача:\n<task>\n${run.task}\n</task>`,
@@ -548,7 +622,6 @@ function createOrchestrator({ db, events, skills, log }) {
             'Напиши итоговое резюме для руководителя проекта: что готово, ключевые решения, риски и открытые вопросы (сведи из разделов «Допущения и открытые вопросы»), следующие шаги. До 300 слов, Markdown.',
           ].join('\n\n') }],
         });
-        recordUsage(run, null, config.models.sonnet, r.usage);
         summary = r.text;
         const id = uuid();
         db.prepare('INSERT INTO artifacts(id, run_id, step_id, key, name, kind, version, content, created_at) VALUES (?,?,?,?,?,?,?,?,?)')
@@ -562,7 +635,7 @@ function createOrchestrator({ db, events, skills, log }) {
     const error = failed.length ? `Не выполнены шаги: ${failed.map((s) => s.title).join(', ')}` : null;
     setStatus(runId, status, { finished_at: now(), error });
     const fresh = q.run.get(runId);
-    events.emit(runId, 'run.done', { summary, costUsd: round6(fresh.cost_usd), status });
+    events.emit(runId, 'run.done', { summary, costUsd: fromMicro(fresh.cost_micro), status });
     events.bus.emit(status === 'done' ? 'run:done' : 'run:failed', { run: publicRun(fresh), userId: fresh.user_id });
   }
 
@@ -570,9 +643,11 @@ function createOrchestrator({ db, events, skills, log }) {
   function create(user, body) {
     const mode = ['auto', 'manual', 'single'].includes(body.mode) ? body.mode : 'auto';
     const depth = ['quick', 'standard', 'full'].includes(body.depth) ? body.depth : 'standard';
-    const task = String(body.task || '').trim();
-    if (task.length < 5) throw new HttpError(400, 'validation', 'Опишите задачу подробнее');
-    if (task.length > config.limits.maxTaskChars) throw new HttpError(400, 'validation', `Задача длиннее ${config.limits.maxTaskChars} символов`);
+    const rawTask = String(body.task || '').trim();
+    if (rawTask.length < 5) throw new HttpError(400, 'validation', 'Опишите задачу подробнее');
+    if (rawTask.length > config.limits.maxTaskChars) throw new HttpError(400, 'validation', `Задача длиннее ${config.limits.maxTaskChars} символов`);
+    // Клиент маскирует до отправки; всё, что он пропустил, маскируем здесь, до записи в БД
+    const task = llm.serverMask(rawTask).text;
     let agents = null;
     if (mode === 'manual') {
       agents = (Array.isArray(body.agents) ? body.agents : []).filter((a) => byId[a] && a !== 'jarvis');
@@ -582,24 +657,28 @@ function createOrchestrator({ db, events, skills, log }) {
       if (!byId[body.agent]) throw new HttpError(400, 'validation', 'Выберите агента');
       agents = [body.agent];
     }
-    if (budgetLeft(user.id) <= 0) throw new HttpError(402, 'budget_exceeded', 'Бюджет месяца исчерпан — обратитесь к администратору');
+    requireRunSlot(user.id);
+    requirePlanningBudget(user.id);
     const id = uuid();
     const title = task.split('\n')[0].slice(0, 80);
     db.prepare(`INSERT INTO runs(id, user_id, title, task, mode, depth, agents, visibility, status, created_at, updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, user.id, title, task, mode, depth, agents ? JSON.stringify(agents) : null,
       body.visibility === 'team' ? 'team' : 'private', 'planning', now(), now());
     events.emit(id, 'run.status', { status: 'planning' });
-    setImmediate(() => plan(id));
+    setImmediate(() => plan(id).catch((e) => log.error({ err: e.message, runId: id }, 'plan crashed')));
     return q.run.get(id);
   }
 
   function replan(runId, feedback) {
     const run = q.run.get(runId);
     if (!['awaiting_approval', 'rejected'].includes(run.status)) throw new HttpError(409, 'conflict', 'Перепланировать можно только неутверждённый план');
-    const f = String(feedback || '').trim().slice(0, 5000);
-    if (!f) throw new HttpError(400, 'validation', 'Напишите, что изменить');
+    const raw = String(feedback || '').trim().slice(0, 5000);
+    if (!raw) throw new HttpError(400, 'validation', 'Напишите, что изменить');
+    const f = llm.serverMask(raw, [run.task, run.feedback || '', run.plan || '']).text;
+    requireRunSlot(run.user_id, runId);
+    requirePlanningBudget(run.user_id, runId);
     setStatus(runId, 'planning', { feedback: f });
-    setImmediate(() => plan(runId));
+    setImmediate(() => plan(runId).catch((e) => log.error({ err: e.message, runId: runId }, 'plan crashed')));
     return q.run.get(runId);
   }
 
@@ -629,34 +708,43 @@ function createOrchestrator({ db, events, skills, log }) {
     const steps = q.steps.all(runId);
     const target = steps.find((s) => s.id === stepId);
     if (!target) throw new HttpError(404, 'not_found', 'Шаг не найден');
+    const rawNote = String(note || '').trim().slice(0, 2000);
+    const cleanNote = rawNote ? llm.serverMask(rawNote, [run.task, run.feedback || '']).text : null;
     const reset = new Set([target.plan_id]);
     let grew = true;
     while (grew) {
       grew = false;
       for (const s of steps) if (!reset.has(s.plan_id) && json(s.depends_on, []).some((d) => reset.has(d))) { reset.add(s.plan_id); grew = true; }
     }
+    // повтор шагов тоже стоит денег: нужна свободная сумма на их оценку
+    const again = estimateMicro({ steps: steps.filter((s) => reset.has(s.plan_id)).map((s) => ({ agent: s.agent, dependsOn: json(s.depends_on, []) })) }, run.depth);
+    requireRunSlot(run.user_id, runId);
+    if (again.highMicro > budgetLeftMicro(run.user_id, runId)) {
+      throw new HttpError(402, 'budget_exceeded', `Повтор шагов оценивается до $${fromMicro(again.highMicro).toFixed(2)} — это больше остатка бюджета месяца`);
+    }
+    db.prepare('UPDATE runs SET estimate_high_micro = cost_micro + ? WHERE id = ?').run(again.highMicro, runId);
     for (const s of steps) {
       if (!reset.has(s.plan_id)) continue;
-      setStep(s.id, { status: 'pending', round: 0, review: null, finished_at: null, note: s.id === stepId ? String(note || '').slice(0, 2000) || null : s.note });
+      setStep(s.id, { status: 'pending', round: 0, review: null, finished_at: null, note: s.id === stepId ? cleanNote : s.note });
       events.emit(runId, 'step.status', { stepId: s.id, status: 'pending', round: 0 });
     }
     setStatus(runId, 'running', { finished_at: null, error: null });
     logEv(runId, `Перезапуск с шага «${target.title}» (${reset.size} шаг.)`, 'info', 'jarvis');
-    execute(runId);
+    execute(runId).catch((e) => log.error({ err: e.message, runId }, 'execute crashed'));
     return q.run.get(runId);
   }
 
   // После рестарта сервера продолжаем незавершённые прогоны
   function resumeAll() {
     for (const r of db.prepare("SELECT id, status FROM runs WHERE status IN ('planning','running')").all()) {
-      if (r.status === 'planning') { setImmediate(() => plan(r.id)); continue; }
+      if (r.status === 'planning') { setImmediate(() => plan(r.id).catch((e) => log.error({ err: e.message, runId: r.id }, 'plan crashed'))); continue; }
       db.prepare("UPDATE steps SET status = 'pending' WHERE run_id = ? AND status IN ('running','review','rework')").run(r.id);
       logEv(r.id, 'Сервер перезапущен — продолжаю прогон', 'warn', 'jarvis');
-      setImmediate(() => execute(r.id));
+      setImmediate(() => execute(r.id).catch((e) => log.error({ err: e.message, runId: r.id }, 'execute crashed')));
     }
   }
 
-  return { create, approve, replan, reject, stop, rerun, resumeAll, publicRun, publicStep, budgetLeft, estimate, validatePlan };
+  return { create, approve, checkApproval, replan, reject, stop, rerun, resumeAll, publicRun, publicStep, budgetLeft, estimate, validatePlan };
 }
 
 module.exports = { createOrchestrator, PLAN_TOOL, REVIEW_TOOL };

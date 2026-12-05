@@ -4,8 +4,8 @@ const { now } = require('./util');
 
 // Хаб событий прогонов: запись в БД (для повтора по Last-Event-ID) + рассылка подписчикам SSE.
 // step.delta не сохраняется (слишком много), остальное — сохраняется.
-function createEvents(db) {
-  const subs = new Map(); // runId → Set<raw response>
+function createEvents(db, limits = { perUser: 8, total: 300 }) {
+  const subs = new Map(); // runId → Set<Sub>; Sub = { raw, userId, check, close }
   const bus = new EventEmitter();
   bus.setMaxListeners(50);
   const insert = db.prepare('INSERT INTO events(run_id, ts, type, data) VALUES (?,?,?,?)');
@@ -22,16 +22,43 @@ function createEvents(db) {
     const ts = now();
     if (type !== 'step.delta') id = Number(insert.run(runId, ts, type, JSON.stringify(data)).lastInsertRowid);
     const set = subs.get(runId);
-    if (set) for (const raw of set) write(raw, id, type, data, ts);
+    if (set) for (const sub of set) write(sub.raw, id, type, data, ts);
   }
 
   // Закрыть все SSE-соединения (при остановке сервера)
   function closeAll() {
-    for (const set of subs.values()) for (const raw of set) { try { raw.end(); } catch { /* ignore */ } }
+    for (const set of subs.values()) for (const sub of [...set]) sub.close(true);
     subs.clear();
   }
 
-  function subscribe(request, reply, runId) {
+  /** Перепроверить права всех подписчиков (выход, отключение пользователя, смена видимости) */
+  function recheckAll() {
+    for (const set of [...subs.values()]) {
+      for (const sub of [...set]) {
+        let ok = false;
+        try { ok = sub.check(); } catch { ok = false; }
+        if (!ok) sub.close(true);
+      }
+    }
+  }
+
+  function count(userId) {
+    let mine = 0;
+    let total = 0;
+    for (const set of subs.values()) for (const sub of set) { total++; if (sub.userId === userId) mine++; }
+    return { mine, total };
+  }
+  /** Можно ли открыть ещё один поток: лимит на пользователя и на сервер */
+  function canSubscribe(userId) {
+    const c = count(userId);
+    return c.mine < limits.perUser && c.total < limits.total;
+  }
+
+  /**
+   * @param {{userId: string, check: () => boolean}} who — check() перепроверяет сессию и право чтения;
+   *   вызывается при каждом ping (20 с) и по recheckAll(). Поток закрывается, как только право пропало.
+   */
+  function subscribe(request, reply, runId, who) {
     const raw = reply.raw;
     reply.hijack();
     raw.writeHead(200, {
@@ -47,18 +74,32 @@ function createEvents(db) {
     // Маркер конца повтора: дальше — живые события (клиент включает звук и анимации)
     write(raw, null, 'sync', { lastId: rows.length ? rows[rows.length - 1].id : last, ts: now() });
     if (!subs.has(runId)) subs.set(runId, new Set());
-    subs.get(runId).add(raw);
-    const ping = setInterval(() => write(raw, null, 'ping', { ts: now() }), 20_000);
-    const close = () => {
-      clearInterval(ping);
-      const set = subs.get(runId);
-      if (set) { set.delete(raw); if (!set.size) subs.delete(runId); }
+    let closed = false;
+    const sub = {
+      raw,
+      userId: who.userId,
+      check: who.check,
+      close(end) {
+        if (closed) return;
+        closed = true;
+        clearInterval(ping);
+        const set = subs.get(runId);
+        if (set) { set.delete(sub); if (!set.size) subs.delete(runId); }
+        if (end) { try { write(raw, null, 'revoked', { ts: now() }); raw.end(); } catch { /* ignore */ } }
+      },
     };
-    request.raw.on('close', close);
-    raw.on('error', close);
+    subs.get(runId).add(sub);
+    const ping = setInterval(() => {
+      let ok = false;
+      try { ok = sub.check(); } catch { ok = false; }
+      if (!ok) { sub.close(true); return; }
+      write(raw, null, 'ping', { ts: now() });
+    }, 20_000);
+    request.raw.on('close', () => sub.close(false));
+    raw.on('error', () => sub.close(false));
   }
 
-  return { emit, subscribe, bus, closeAll };
+  return { emit, subscribe, canSubscribe, recheckAll, bus, closeAll };
 }
 
 module.exports = { createEvents };

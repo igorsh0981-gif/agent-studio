@@ -1,51 +1,98 @@
 'use strict';
 const config = require('./config');
 
-let maskLib = null;
-function getMask() {
-  if (maskLib) return maskLib;
-  try { maskLib = require('../shared/mask.js'); } catch { maskLib = { mask: (t) => ({ text: t, found: [] }), newState: () => ({}) }; }
-  return maskLib;
+// Модуль маскирования обязателен: без него сервер не запускается (fail-closed).
+const maskLib = require('../shared/mask.js');
+if (!maskLib || typeof maskLib.mask !== 'function' || !maskLib.PROTECT_SOURCE) {
+  throw new Error('shared/mask.js не загружен — отправка данных в Anthropic запрещена');
 }
 
-const TOKEN_RE = /\[[A-ZА-ЯЁ]+(?:-[A-ZА-ЯЁ]?\d+)?\]/g;
+// Защищаем только настоящие токены: [ТИП-N], [ТИП-SN] (до 9 цифр), [CVV], «[секрет скрыт]».
+// Конструкция вида [КАРТА-8600123456789012] токеном не считается и маскируется заново.
+const TOKEN_RE = new RegExp(maskLib.PROTECT_SOURCE.replace(/\|\\u0000.*$/, ''), 'g');
 
-// Второй слой маскирования на сервере: всё, что клиент мог пропустить.
-// Существующие токены клиента защищаем, новые помечаем префиксом S, чтобы номера не пересеклись.
-function serverMask(text) {
-  if (typeof text !== 'string' || !text) return { text, count: 0 };
-  const saved = [];
-  const shielded = text.replace(TOKEN_RE, (m) => { saved.push(m); return `\u0000${saved.length - 1}\u0000`; });
-  const m = getMask();
-  const r = m.mask(shielded, m.newState());
-  if (!r.found || !r.found.length) return { text, count: 0 };
-  const renamed = r.text.replace(/\[([A-ZА-ЯЁ]+)-(\d+)\]/g, '[$1-S$2]');
-  const restored = renamed.replace(/\u0000(\d+)\u0000/g, (_, i) => saved[Number(i)]);
-  return { text: restored, count: r.found.length };
+/**
+ * Второй слой маскирования на сервере: всё, что клиент мог пропустить.
+ * Существующие токены клиента защищаем, новые помечаем префиксом S, чтобы номера не пересеклись.
+ * Один state на весь запрос: одно значение → один токен во всех частях запроса.
+ */
+const S_TOKEN_RE = /\[([A-ZА-ЯЁ]+)-S(\d{1,9})\]/g;
+
+function createServerMasker() {
+  const state = maskLib.newState();
+  let count = 0;
+  /** Учесть уже выданные серверные номера [ТИП-SN], чтобы новые не совпали с ними. */
+  function reserve(text) {
+    if (typeof text !== 'string') return;
+    for (const m of text.matchAll(S_TOKEN_RE)) {
+      const n = Number(m[2]);
+      if (!(state.counters[m[1]] >= n)) state.counters[m[1]] = n;
+    }
+  }
+  function maskText(text) {
+    if (typeof text !== 'string' || !text) return text;
+    const saved = [];
+    const shielded = text.replace(TOKEN_RE, (m) => { saved.push(m); return `\u0000${saved.length - 1}\u0000`; });
+    const r = maskLib.mask(shielded, state);
+    if (!r.found || !r.found.length) return text;
+    count += r.found.length;
+    const renamed = r.text.replace(/\[([A-ZА-ЯЁ]+)-(\d+)\]/g, '[$1-S$2]');
+    return renamed.replace(/\u0000(\d+)\u0000/g, (_, i) => saved[Number(i)]);
+  }
+  return { maskText, reserve, get count() { return count; } };
+}
+
+/** @param {string} text @param {string[]} [context] тексты прогона, чьи серверные токены нельзя переиспользовать */
+function serverMask(text, context = []) {
+  const m = createServerMasker();
+  for (const c of context) m.reserve(c);
+  m.reserve(text);
+  const out = m.maskText(text);
+  return { text: out, count: m.count };
+}
+
+function maskBlocks(content, masker) {
+  if (typeof content === 'string') return masker.maskText(content);
+  if (Array.isArray(content)) {
+    return content.map((b) => (b && b.type === 'text' ? { ...b, text: masker.maskText(b.text) } : b));
+  }
+  return content;
+}
+
+/** Маскирует system и messages одним state: сначала system (детерминированно для кэша промпта), затем сообщения. */
+function blockTexts(content) {
+  if (typeof content === 'string') return [content];
+  if (Array.isArray(content)) return content.filter((b) => b && b.type === 'text').map((b) => b.text);
+  return [];
+}
+
+function maskRequest(system, messages) {
+  const masker = createServerMasker();
+  for (const t of blockTexts(system)) masker.reserve(t);
+  for (const msg of messages) for (const t of blockTexts(msg.content)) masker.reserve(t);
+  const sys = maskBlocks(system, masker);
+  const msgs = messages.map((msg) => ({ ...msg, content: maskBlocks(msg.content, masker) }));
+  return { system: sys, messages: msgs, count: masker.count };
 }
 
 function maskMessages(messages) {
-  let count = 0;
-  const out = messages.map((msg) => {
-    if (typeof msg.content === 'string') {
-      const r = serverMask(msg.content); count += r.count;
-      return { ...msg, content: r.text };
-    }
-    if (Array.isArray(msg.content)) {
-      return {
-        ...msg,
-        content: msg.content.map((b) => {
-          if (b.type === 'text') { const r = serverMask(b.text); count += r.count; return { ...b, text: r.text }; }
-          return b;
-        }),
-      };
-    }
-    return msg;
-  });
-  return { messages: out, count };
+  const r = maskRequest(undefined, messages);
+  return { messages: r.messages, count: r.count };
+}
+
+/** Самопроверка при старте: если маскирование не работает, сервер не поднимается. */
+function selfTest() {
+  const probe = 'Карта 8600 1234 5678 9012, тел +998 90 123 45 67, ПИНФЛ 31234567890123, паспорт AA1234567, [КАРТА-8600123456789012]';
+  const out = serverMask(probe).text;
+  for (const raw of ['8600 1234 5678 9012', '90 123 45 67', '31234567890123', 'AA1234567', '8600123456789012']) {
+    if (out.includes(raw)) throw new Error(`Самопроверка маскирования не пройдена: «${raw}» не замаскирован`);
+  }
+  return true;
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** Ошибка с текстом, который можно показать пользователю */
+function userError(message, extra = {}) { return Object.assign(new Error(message), { expose: true }, extra); }
 
 /**
  * Потоковый вызов Messages API.
@@ -53,10 +100,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  */
 async function call({ model, system, messages, maxTokens = 4000, tools, toolChoice, onDelta, signal, log }) {
   if (!config.anthropic.apiKey && !/127\.0\.0\.1|localhost/.test(config.anthropic.baseUrl)) {
-    throw new Error('На сервере не задан ANTHROPIC_API_KEY');
+    throw userError('На сервере не задан ANTHROPIC_API_KEY');
   }
-  const masked = maskMessages(messages);
-  const body = { model, max_tokens: maxTokens, system, messages: masked.messages, stream: true };
+  const masked = maskRequest(system, messages);
+  const body = { model, max_tokens: maxTokens, system: masked.system, messages: masked.messages, stream: true };
   if (tools) body.tools = tools;
   if (toolChoice) body.tool_choice = toolChoice;
 
@@ -80,20 +127,19 @@ async function call({ model, system, messages, maxTokens = 4000, tools, toolChoi
     } catch (e) {
       if (signal && signal.aborted) throw e;
       if (attempt < 4) { await sleep(2000 * 2 ** (attempt - 1)); continue; }
-      throw new Error('Нет связи с Anthropic API');
+      throw userError('Нет связи с Anthropic API');
     }
     if (res.status === 429 || res.status === 529 || res.status >= 500) {
       const ra = Number(res.headers.get('retry-after'));
       await res.text().catch(() => {});
       if (attempt < 4) { await sleep(ra > 0 ? Math.min(ra, 60) * 1000 : 2000 * 2 ** (attempt - 1)); continue; }
-      throw new Error(`Anthropic API перегружен (HTTP ${res.status})`);
+      throw userError(`Anthropic API перегружен (HTTP ${res.status})`);
     }
     if (!res.ok) {
       const t = await res.text().catch(() => '');
       log && log.error({ status: res.status, body: t.slice(0, 500) }, 'anthropic error');
-      let msg = `Anthropic API вернул ошибку ${res.status}`;
-      try { const j = JSON.parse(t); if (j.error && j.error.message) msg += `: ${j.error.message}`; } catch { /* ignore */ }
-      throw new Error(msg);
+      // подробности ответа API — только в журнал сервера
+      throw userError(res.status === 400 ? 'Anthropic API отклонил запрос (слишком длинный контекст или неверные параметры)' : `Anthropic API вернул ошибку ${res.status}`);
     }
     const result = await readStream(res, onDelta);
     result.maskedCount = masked.count;
@@ -109,6 +155,7 @@ async function readStream(res, onDelta) {
   let inTool = false;
   const usage = { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 };
   let stopReason = null;
+  try {
   for await (const chunk of res.body) {
     buf += decoder.decode(chunk, { stream: true });
     let idx;
@@ -138,11 +185,18 @@ async function readStream(res, onDelta) {
           if (ev.usage) Object.assign(usage, pickUsage(ev.usage, true));
           break;
         case 'error':
-          throw new Error(`Anthropic stream error: ${(ev.error && ev.error.message) || 'unknown'}`);
+          throw userError('Anthropic API прервал ответ (перегрузка или внутренняя ошибка) — повторите шаг');
         default:
           break;
       }
     }
+  }
+  } catch (e) {
+    // Токены уже потрачены: возвращаем частичный расход, чтобы учесть его в бюджете.
+    // Если итоговый счётчик не пришёл, оцениваем вывод по длине текста (≈2,5 символа на токен).
+    const est = Math.ceil((text.length + toolJson.length) / 2.5);
+    e.partialUsage = { ...usage, output_tokens: Math.max(usage.output_tokens || 0, est) };
+    throw e;
   }
   void inTool;
   let toolInput = null;
@@ -159,4 +213,4 @@ function pickUsage(u, onlyOutput = false) {
   return r;
 }
 
-module.exports = { call, serverMask, maskMessages };
+module.exports = { call, serverMask, maskMessages, maskRequest, selfTest };

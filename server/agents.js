@@ -59,7 +59,8 @@ const AGENTS = [
   },
 ];
 
-const byId = Object.fromEntries(AGENTS.map((a) => [a.id, a]));
+// Без прототипа: byId['constructor'] / byId['__proto__'] — undefined, а не функции Object
+const byId = Object.freeze(Object.assign(Object.create(null), Object.fromEntries(AGENTS.map((a) => [a.id, a]))));
 const modelFor = (agentId) => config.models[byId[agentId].tier];
 const tierOfModel = (model) => (Object.entries(config.models).find(([, m]) => m === model) || ['sonnet'])[0];
 
@@ -70,13 +71,19 @@ function publicAgents() {
   }));
 }
 
-function costUsd(model, usage) {
+// Цена в $ за 1 млн токенов = микродолларов за токен. Считаем в тысячных долях микродоллара целыми
+// числами и округляем один раз на вызов (HALF_UP): кэш-чтение 0,1×, кэш-запись 1,25× цены входа.
+const milli = (price) => Math.round(Number(price) * 1000);
+function costMicro(model, usage) {
   const p = config.prices[tierOfModel(model)] || config.prices.sonnet;
-  const inT = usage.input_tokens || 0;
-  const outT = usage.output_tokens || 0;
-  const cr = usage.cache_read_input_tokens || 0;
-  const cw = usage.cache_creation_input_tokens || 0;
-  return (inT * p.in + outT * p.out + cr * p.in * 0.1 + cw * p.in * 1.25) / 1e6;
+  const tok = (k) => Math.max(0, Math.floor(Number(usage[k]) || 0));
+  const pin = milli(p.in);
+  const pout = milli(p.out);
+  const total = tok('input_tokens') * pin + tok('output_tokens') * pout
+    + Math.floor((tok('cache_read_input_tokens') * pin + 5) / 10)
+    + Math.floor((tok('cache_creation_input_tokens') * pin * 5 + 2) / 4);
+  return Math.floor((total + 500) / 1000);
 }
+const costUsd = (model, usage) => costMicro(model, usage) / 1e6; // для совместимости и тестов
 
-module.exports = { AGENTS, byId, modelFor, tierOfModel, publicAgents, costUsd };
+module.exports = { AGENTS, byId, modelFor, tierOfModel, publicAgents, costUsd, costMicro };

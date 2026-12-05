@@ -463,7 +463,21 @@
       // счёт: подряд или группами (первая группа не короче 4 цифр — не сумма и не телефон)
       return !multi || groups[i].d.length >= 4 ? 'СЧЁТ' : null;
     }
-    if (!multi && n === 14) return 'ПИНФЛ';
+    if (n === 14) {
+      if (!multi) return 'ПИНФЛ';
+      // группами («3120 1234 5678 90»): первая цифра 1–6, группы не короче 2 цифр,
+      // и это не сумма с разрядами (все группы после первой — ровно по 3 цифры)
+      var c = digits.charAt(0);
+      if (c >= '1' && c <= '6' && groups[i].d.length >= 2) {
+        var thousands = true;
+        var ok = true;
+        for (var u = i + 1; u <= j; u++) {
+          if (groups[u].d.length < 2) ok = false;
+          if (groups[u].d.length !== 3) thousands = false;
+        }
+        if (ok && !thousands && !luhnCardGroups(groups, i, j, digits)) return 'ПИНФЛ';
+      }
+    }
     if (n < 13 || n > 19) return null;
     var c0 = digits.charAt(0);
     if (c0 === '0' || c0 === '1') return null; // MII 0/1 — не платёжные карты (отсекает метки времени в мс)
@@ -478,6 +492,13 @@
       if (groups[j].d.length > 6) return null;
     }
     return luhn(digits) ? 'КАРТА' : null;
+  }
+
+  // 14 цифр группами, которые одновременно похожи на карту (Diners: 4-6-4, Луна) — это карта, не ПИНФЛ
+  function luhnCardGroups(groups, i, j, digits) {
+    if (groups[i].d.length !== 4) return false;
+    for (var t = i + 1; t <= j; t++) if (groups[t].d.length < 4 || groups[t].d.length > 6) return false;
+    return luhn(digits);
   }
 
   function passNumbers(s, ctx) {
@@ -503,10 +524,13 @@
           acc += groups[t].d.length;
           if (acc >= 10) { minStart = t + 1; break; }
         }
-      } else if (RE_LATIN_L.test(p1) || (p1 === '-' && RE_LATIN_L.test(p2)) || (/[.,]/.test(p1) && RE_DIGIT.test(p2))) {
-        minStart = 1; // «v1…», «NBU-…», дробная часть «1.5»
+      } else if (/[.,]/.test(p1) && RE_DIGIT.test(p2)) {
+        minStart = 1; // дробная часть «1.5»
       }
-      var maxEnd = RE_LATIN_L.test(n1) || (/[.,]/.test(n1) && RE_DIGIT.test(n2)) ? k - 2 : k - 1;
+      // Буква перед/после цепочки («PAN-8600…», «card8600…», «…9012x») больше не отключает разбор:
+      // классификатор принимает только длинные значения (карта по Луну, 14/20 цифр), поэтому
+      // короткие идентификаторы вида «NBU-1234», «v1.5» не затрагиваются.
+      var maxEnd = (/[.,]/.test(n1) && RE_DIGIT.test(n2)) ? k - 2 : k - 1;
 
       var out = '';
       var cursor = 0;
@@ -535,10 +559,18 @@
   }
 
   // 7. ПАСПОРТ / ID-карта: 2 заглавные латинские буквы (или кириллические двойники) + 7 цифр
-  var PASSPORT_RE = /([A-ZАВЕКМНОРСТХ]{2})([ \u00A0]?)(\d{7})(?!\d)/g;
+  var PASSPORT_RE = /([A-ZАВЕКМНОРСТХ]{2})([ \u00A0\-]?)(\d{7})(?!\d)/g;
+  // после «паспорт», «серия», «passport», «ID-карта» — любой регистр и кириллица, разделитель « », «-», «№»
+  var PASSPORT_KW_RE = /((?:паспорт[а-я]*|серия|passport|id[ \-]?карт[а-я]*|id[ \-]?card)[^\n\d\uFDD0\uFDD1]{0,12}?)([A-Za-zА-Яа-яЁё]{2}[ \u00A0\-№N]{0,3}\d{7})(?!\d)/gi;
   var PASSPORT_STOP = { ID: 1, OK: 1, PR: 1, MR: 1, QA: 1, UI: 1, UX: 1, VS: 1, HR: 1, IT: 1, PM: 1, DB: 1, OS: 1, NO: 1 };
 
   function passPassport(s, ctx) {
+    s = sub(s, PASSPORT_KW_RE, function (m, str) {
+      if (RE_LETTER.test(ch(str, m.index - 1))) return null;
+      if (RE_ALNUM.test(ch(str, m.index + m[1].length - 1)) && RE_LETTER.test(m[2].charAt(0)) && /[A-Za-zА-Яа-яЁё]$/.test(m[1])) return null;
+      if (/[A-Za-zА-Яа-яЁё]/.test(ch(str, m.index + m[0].length))) return null;
+      return m[1] + ctx.put('ПАСПОРТ', m[2]);
+    });
     return sub(s, PASSPORT_RE, function (m, str) {
       if (RE_ALNUM.test(ch(str, m.index - 1))) return null;
       var a = ch(str, m.index + m[0].length);
@@ -562,6 +594,15 @@
   var PHONE_8_RE = new RegExp('8' + PS + '\\(?(?:9\\d|' + UZ_CODES + ')\\)?' + UZ_TAIL + '(?!' + PS + '\\d)', 'g');
   // 90 123 45 67, (90) 123-45-67 — только с разделителем после кода оператора
   var PHONE_LOCAL_RE = new RegExp('(?:\\(' + UZ_CODES + '\\)' + PS + '|' + UZ_CODES + GS + ')\\d{3}' + PS + '\\d{2}' + PS + '\\d{2}(?!' + PS + '\\d)', 'g');
+  // 901234567 — 9 цифр слитно с кодом оператора (не часть более длинного числа и не сумма)
+  var PHONE_BARE_RE = new RegExp(UZ_CODES + '\\d{7}(?!\\d)', 'g');
+  // после «тел.», «телефон», «phone», «моб.» — любой формат с 9–12 цифрами
+  var PHONE_KW_RE = new RegExp(
+    '((?:тел(?:ефон)?|моб(?:ильный)?|phone|tel|mobile|whatsapp|telegram|телеграм)\\.?' + SP + '*[:№#\\-–—]?' + SP + '*)' +
+    '(\\(?\\d[\\d \\u00A0\\u2009\\u202F\\-()]{7,18}\\d)', 'gi');
+  var CURRENCY_AFTER_RE = /^[ \t\u00A0\u2009\u202F]*(?:сум|сўм|so[ʻʼ'‘’`]?m|sum(?![a-z])|uzs|руб|rub|usd|eur|\$|€|%|тийин|тыйин|тыс|млн|млрд)/i;
+  var CURRENCY_BEFORE_RE = /(?:\$|€|сумм[аеуы]|amount|итого|баланс)[ \t\u00A0:]*$/i;
+
   // любой международный: +<код> …, 10–15 цифр
   var PHONE_INTL_RE = /\+\d+(?:(?:[ \u00A0\u2009\u202F\-]|[ \u00A0\u2009\u202F\-]?\(|\)[ \u00A0\u2009\u202F\-]?)\d+)*/g;
 
@@ -604,6 +645,26 @@
       if (!phoneLeftOk(str, m.index, true) || !phoneRightOk(str, m.index + m[0].length)) return null;
       return ctx.put('ТЕЛЕФОН', m[0]);
     });
+    s = sub(s, PHONE_KW_RE, function (m, str) {
+      if (RE_LETTER.test(ch(str, m.index - 1))) return null; // «отель», «Hotel»
+      var num = m[2];
+      var n = digitsOnly(num).length;
+      if (n < 9 || n > 12) return null;
+      if (!phoneRightOk(str, m.index + m[0].length) || RE_DIGIT.test(ch(str, m.index + m[0].length))) return null;
+      if (CURRENCY_AFTER_RE.test(str.slice(m.index + m[0].length, m.index + m[0].length + 12))) return null;
+      return m[1] + ctx.put('ТЕЛЕФОН', num);
+    });
+    s = sub(s, PHONE_BARE_RE, function (m, str) {
+      var end = m.index + m[0].length;
+      if (RE_ALNUM.test(ch(str, m.index - 1)) || RE_ALNUM.test(ch(str, end))) return null;
+      if (/[.,]/.test(ch(str, m.index - 1)) && RE_DIGIT.test(ch(str, m.index - 2))) return null;
+      if (/[.,]/.test(ch(str, end)) && RE_DIGIT.test(ch(str, end + 1))) return null;
+      if (RE_SEP_CH.test(ch(str, m.index - 1)) && RE_DIGIT.test(ch(str, m.index - 2))) return null; // хвост группы цифр
+      if (RE_SEP_CH.test(ch(str, end)) && RE_DIGIT.test(ch(str, end + 1))) return null;
+      if (CURRENCY_AFTER_RE.test(str.slice(end, end + 12))) return null; // «901234567 сум»
+      if (CURRENCY_BEFORE_RE.test(str.slice(Math.max(0, m.index - 16), m.index))) return null;
+      return ctx.put('ТЕЛЕФОН', m[0]);
+    });
     return s;
   }
 
@@ -620,7 +681,58 @@
     });
   }
 
-  // 10. ФИО: только после «ФИО:», «Ф.И.О.», «Клиент:», «Получатель:», «Отправитель:» — 2–3 слова с заглавной
+  // 10. ФИО.
+  // а) после «ФИО:», «Ф.И.О.», «Клиент:», «Получатель:», «Отправитель:» и др. — 1–3 слова с заглавной;
+  // б) без ключевого слова — по признакам: отчество (-ович/-овна, o'g'li/qizi), инициалы + фамилия,
+  //    известное имя + фамилия (-ов/-ова/-ин/-ский…). Ложное срабатывание лучше пропуска: значение
+  //    восстанавливается на устройстве пользователя, а модель видит только токен.
+  var FIRST_NAMES = {};
+  (function () {
+    var list = [
+    'гульнора гульнара дильфуза дилфуза юлдуз ' +
+    'abdulla abror ahmad akmal aleksandr aleksey alexander alexey alina alisher anastasia andrey anna anton anvar',
+    'artem azamat aziz aziza bahodir bahrom bahtiyor barno baxtiyor behzod bekzod bobur boris botir daria darya',
+    'davron denis dilfuza dilnoza dilshod diyora dmitriy dmitry doston ekaterina eldor elena elyor erkin evgeniy',
+    'evgeny farhod farrukh farrux farxod feruza fotima furkat gavhar gulnora gulnoza hamid hasan hilola hurshid',
+    'husan igor ikrom ilhom ilya irina iskandar islom ismoil ivan jahongir jamshid jasur javohir julia kamila kamol',
+    'kamola kirill komil konstantin ksenia laziz lola madina maksim malika mansur maria marina mariya maxim mikhail',
+    'mohinur mohira muhammad munira munisa murod nafisa nargiza natalia natalya nigora nikita nikolay nilufar nina',
+    'nodir nodira nozima nurbek odil oleg olga otabek oybek ozoda pavel polina rahim ravshan roman ruslan rustam',
+    'sabina said saida sanjar sardor sarvar sayyora sergei sergey sevara shahlo shahnoza shahzod shavkat sherzod',
+    'shohruh shohrux shuhrat shuxrat stanislav svetlana tatiana tatyana temur timur tohir ulugbek umid umida vadim',
+    'valentina victoria viktor viktoria vladimir vladislav xurshid yulduz yulia yuri yuriy yusuf zafar zarina',
+    'zilola zulfiya абдулазиз абдулла абдурахмон абдурашид аброр аваз азамат азиз азиза акбар акмал александр',
+    'александра алексей алижон алина алишер алла альбина анастасия анатолий анвар андрей анна антон аркадий артем',
+    'артур артём аслиддин ахмад ахмед барно бахадыр баходир бахром бахтияр бахтиёр бекзод бехзод бобомурод бобур',
+    'борис ботир вадим валентин валентина валерий валерия валижон василий вера вероника виктор виктория виталий',
+    'владимир владислав вячеслав гавхар гайрат галина геннадий георгий глеб григорий гулноза гулнора гулчехра',
+    'гульнара гульноза даврон дамир даниил данил дарья денис диана дилноза дилором дилфуза дилшод дильноза диёра',
+    'дмитрий достон евгений евгения егор екатерина елена елизавета жавохир жамшид жанна жасур жахонгир журабек',
+    'зарина зафар зилола зиёд зокир зоя зулфия иброхим иван игорь икром илхом ильхом илья илёс инна ирина искандар',
+    'исмоил камила камол камола карина кахрамон кирилл комил константин кристина ксения лазиз лариса латиф лейла',
+    'леонид лидия лилия лола любовь людмила мадина максим малика мансур марат маргарита марина мария марк мафтуна',
+    'мирзо михаил мохинур мохира мунира муниса мурод муродбек мухаммад мухаммадали мухиддин мухлиса надежда наргиза',
+    'наталия наталья нафиса нигора никита николай нилуфар нилуфара нина нодир нодира нозима носир нурбек нуриддин',
+    'одил озода ойбек оксана олег ольга отабек павел парвиз петр полина пётр равшан рахим рахмон регина ренат ринат',
+    'робия роман руслан рустам сабина саид саида сайдулла сайёра санжар сарвар сарвиноз сардор светлана севара',
+    'сергей собир софия софья станислав степан сурайё тамара татьяна темур тимофей тимур толиб тохир улугбек ульяна',
+    'умид умида файзулла фаррух фарход федор феруза фотима фуркат фёдор хайрулла хамид хасан хилола хуршид хуршида',
+    'хусан шавкат шамсиддин шахзод шахло шахноза шерали шерзод ширин шоира шохжахон шохрух шухрат эдуард элдор',
+    'эльвира эльдар эльмира элёр эркин юлдуз юлия юрий юсуф яна ярослав ёркин'
+    ].join(' ').split(' ');
+    for (var q = 0; q < list.length; q++) FIRST_NAMES[list[q]] = true;
+  })();
+  var SURNAME_END = /(?:ов|ев|ёв|ин|ын|ова|ева|ёва|ина|ына|ский|цкий|ская|цкая|енко|ян|швили|дзе|ov|ev|ova|eva|in|ina|skiy|skaya|sky|enko|yan|shvili|dze)$/;
+  var PATRONYMIC_END = /(?:ович|евич|ьич|овна|евна|ична|инична|ovich|evich|ovna|evna|ichna)$/;
+  function nameKey(w) { return w.toLowerCase().replace(/ё/g, 'е').replace(/[ʻʼ'‘’`]/g, ''); }
+  function nameKind(tok) {
+    if (/\.$/.test(tok)) return /^[^.]+\.[ \t\u00A0\u2009\u202F]?[^.]+\.$/.test(tok) ? 'INIT2' : 'INIT';
+    var k = nameKey(tok);
+    if (k.length >= 6 && PATRONYMIC_END.test(k)) return 'PAT';
+    if (hasOwn(FIRST_NAMES, k) || hasOwn(FIRST_NAMES, k.replace(/е/g, 'ё'))) return 'FIRST';
+    if (k.length >= 4 && SURNAME_END.test(k)) return 'SUR';
+    return 'OTHER';
+  }
   var CAP = 'A-ZА-ЯЁЎҚҒҲ';
   var LOW = 'a-zа-яёўқғҳ';
   var APOS = 'ʻʼ\'‘’`';
@@ -628,22 +740,76 @@
   var NAME_INIT = '[' + CAP + ']\\.(?:' + SP + '?[' + CAP + ']\\.)?';
   var NAME_TOKEN = '(?:' + NAME_WORD + '|' + NAME_INIT + ')';
   var PATRONYMIC = '(?:o[ʻʼ\'‘’`]g[ʻʼ\'‘’`]li|qizi|ўғли|угли|қизи|кизи)';
+  var FIO_KW = 'ФИО|Ф\\.' + SP + '?И\\.' + SP + '?О\\.?|' +
+    '[Кк]лиент(?:ка)?|КЛИЕНТ|[Пп]олучатель|ПОЛУЧАТЕЛЬ|[Оо]тправитель|ОТПРАВИТЕЛЬ|[Сс]отрудни(?:к|ца)|[Зз]а[её]мщик|' +
+    '[Зз]аявитель|[Вв]ладелец|[Пп]лательщик|[Дд]ержатель|[Гг]ражданин|[Гг]ражданка|[Аа]бонент|' +
+    '[Cc]lient|[Cc]ustomer|[Rr]ecipient|[Ss]ender|[Ff]ull' + SP + '+name|[Cc]ardholder|[Hh]older';
   var FIO_RE = new RegExp(
-    '(ФИО|Ф\\.' + SP + '?И\\.' + SP + '?О\\.?|[Кк]лиент|КЛИЕНТ|[Пп]олучатель|ПОЛУЧАТЕЛЬ|[Оо]тправитель|ОТПРАВИТЕЛЬ)' +
+    '(' + FIO_KW + ')' +
     '(' + SP + '*[:\\-–—]' + SP + '*|' + SP + '+)' + // альтернативы не пересекаются — без квадратичного перебора
-    '(' + NAME_TOKEN + '(?:' + SP + '+' + NAME_TOKEN + '){1,2}(?:' + SP + '+' + PATRONYMIC + ')?)', 'g');
+    '(' + NAME_TOKEN + '(?:' + SP + '+' + NAME_TOKEN + '){0,2}(?:' + SP + '+' + PATRONYMIC + ')?)', 'g');
+  // последовательность из 2–4 «именных» слов без ключевого слова
+  var NAME_SEQ_RE = new RegExp(NAME_TOKEN + '(?:' + SP + '+' + NAME_TOKEN + '){1,3}(?:' + SP + '+' + PATRONYMIC + ')?', 'g');
+  var NAME_TOKEN_RE = new RegExp(PATRONYMIC + '|' + NAME_INIT + '|' + NAME_WORD, 'g');
+  var UZ_PATRONYMIC_RE = new RegExp('^' + PATRONYMIC + '$', 'i');
   var HAS_NAME_WORD_RE = new RegExp('[' + CAP + '][' + CAP + LOW + APOS + ']+');
 
+  /** Разбор последовательности «именных» слов: [{t, s, e, kind}] */
+  function nameTokens(seq) {
+    var out = [];
+    var mm;
+    NAME_TOKEN_RE.lastIndex = 0;
+    while ((mm = NAME_TOKEN_RE.exec(seq)) !== null) {
+      var t = mm[0];
+      out.push({ t: t, s: mm.index, e: mm.index + t.length, kind: UZ_PATRONYMIC_RE.test(t) ? 'UZPAT' : nameKind(t) });
+    }
+    NAME_TOKEN_RE.lastIndex = 0;
+    return out;
+  }
+  function hasKind(toks, kind) {
+    for (var q = 0; q < toks.length; q++) if (toks[q].kind === kind) return true;
+    return false;
+  }
+  /** Есть ли признаки имени человека (без ключевого слова) */
+  function looksLikePerson(toks) {
+    if (toks.length < 2) return false;
+    if (hasKind(toks, 'PAT') || hasKind(toks, 'UZPAT')) return true;
+    if (hasKind(toks, 'INIT2')) return true;
+    if (hasKind(toks, 'INIT') && hasKind(toks, 'SUR')) return true;
+    if (hasKind(toks, 'FIRST') && (hasKind(toks, 'SUR') || toks.length >= 3)) return true;
+    return false;
+  }
+
   function passFio(s, ctx) {
-    return sub(s, FIO_RE, function (m, str) {
+    s = sub(s, FIO_RE, function (m, str) {
       if (RE_LETTER.test(ch(str, m.index - 1))) return null;
       var kw = m[1];
       var sep = m[2];
       if (!sep) return null;
       var isFio = kw.charAt(0) === 'Ф';
-      if (!isFio && !/[:\-–—]/.test(sep)) return null; // «Клиент Иванов» без двоеточия — не форма
+      var formSep = /[:\-–—]/.test(sep);
+      var toks = nameTokens(m[3]);
       if (!HAS_NAME_WORD_RE.test(m[3])) return null; // одни инициалы
+      var strong = false;
+      for (var q = 0; q < toks.length; q++) if (toks[q].kind !== 'OTHER') strong = true;
+      var ok = (isFio || formSep) ? (toks.length >= 2 || strong) : strong; // «Клиент: ООО …» — нет; «Клиент Иванов» — да
+      if (!ok) return null;
       return kw + sep + ctx.put('ФИО', m[3]);
+    });
+    return sub(s, NAME_SEQ_RE, function (m, str) {
+      if (RE_LETTER.test(ch(str, m.index - 1)) || RE_LETTER.test(ch(str, m.index + m[0].length))) return null;
+      var toks = nameTokens(m[0]);
+      // обрезаем по краям слова без признаков («Привет Иван Петров» → «Иван Петров»)
+      var a = 0;
+      var b = toks.length - 1;
+      while (a <= b && toks[a].kind === 'OTHER') a++;
+      while (b >= a && toks[b].kind === 'OTHER') b--;
+      if (b - a < 1) return null;
+      var core = toks.slice(a, b + 1);
+      if (!looksLikePerson(core)) return null;
+      var from = core[0].s;
+      var to = core[core.length - 1].e;
+      return m[0].slice(0, from) + ctx.put('ФИО', m[0].slice(from, to)) + m[0].slice(to);
     });
   }
 
@@ -680,8 +846,8 @@
     passEmail,
     passNumbers,
     passPassport,
+    passInn, // до телефонов: 9 цифр после «ИНН/STIR» — это ИНН, а не номер оператора
     passPhones,
-    passInn,
     passFio,
     passAddress
   ];
@@ -758,6 +924,8 @@
     unmask: unmask,
     newState: newState,
     summarize: summarize,
-    TYPES: TYPES
+    TYPES: TYPES,
+    // шаблон «уже замаскированного» (токены, [CVV], служебные символы) — для второго слоя на сервере
+    PROTECT_SOURCE: PROTECT_RE.source
   });
 }));

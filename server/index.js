@@ -11,7 +11,8 @@ const { createOrchestrator } = require('./orchestrator');
 const { runRoutes } = require('./routes-runs');
 const { adminRoutes } = require('./routes-admin');
 const { createLegacyImporter } = require('./legacy');
-const { now, sendError, HttpError } = require('./util');
+const { now, sendError, HttpError, clientIp } = require('./util');
+const llm = require('./llm');
 
 const ROOT = path.join(__dirname, '..');
 
@@ -24,7 +25,7 @@ function loadTelegram(log) {
 
 const CSP = [
   "default-src 'self'",
-  "script-src 'self' https://telegram.org",
+  "script-src 'self'",
   "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
   "font-src 'self' https://fonts.gstatic.com data:",
   "img-src 'self' data: blob:",
@@ -37,11 +38,14 @@ const CSP = [
 ].join('; ');
 
 async function buildApp(opts = {}) {
+  // Маскирование обязано работать до приёма первого запроса (иначе — не стартуем)
+  llm.selfTest();
   const app = Fastify({
     logger: opts.logger !== undefined ? opts.logger : { level: config.isProd ? 'info' : 'warn' },
-    trustProxy: true,
+    trustProxy: false, // адрес клиента — см. util.clientIp (X-Real-IP Railway)
     bodyLimit: 2 * 1024 * 1024,
-    disableRequestLogging: config.isProd,
+    // В production не пишем строки запросов: в URL бывают токены приглашений
+    logController: new Fastify.LogController({ disableRequestLogging: config.isProd }),
   });
   const log = app.log;
   const dataDir = opts.dataDir || config.dataDir;
@@ -52,18 +56,20 @@ async function buildApp(opts = {}) {
     try { auditStmt.run(now(), userId || null, action, target == null ? null : String(target).slice(0, 300), ip || null, details ? JSON.stringify(details) : null); } catch (e) { log.warn({ err: e.message }, 'audit failed'); }
   };
 
-  const events = createEvents(db);
+  const events = createEvents(db, { perUser: config.limits.maxSsePerUser, total: config.limits.maxSseTotal });
   const skills = createSkills(db, log);
-  const auth = createAuth({ db, log, audit });
+  const auth = createAuth({ db, log, audit, onRevoke: () => events.recheckAll() });
   const orch = createOrchestrator({ db, events, skills, log });
   const telegram = opts.telegram === false ? null : loadTelegram(log);
   const importLegacy = createLegacyImporter({ db, log, file: opts.legacyFile !== undefined ? opts.legacyFile : config.legacySessionsFile });
 
+  app.decorateRequest('clientIp', { getter() { return clientIp(this); } });
   await app.register(require('@fastify/cookie'));
   await app.register(require('@fastify/rate-limit'), {
     global: true,
     max: 600,
     timeWindow: '1 minute',
+    keyGenerator: (req) => clientIp(req),
     errorResponseBuilder: (req, ctx) => ({ statusCode: 429, error: { code: 'rate_limited', message: `Слишком много запросов. Повторите через ${Math.ceil(ctx.ttl / 1000)} с` } }),
   });
   await app.register(require('@fastify/helmet'), {
@@ -79,7 +85,10 @@ async function buildApp(opts = {}) {
     const url = request.url;
     if (!reply.getHeader('content-security-policy')) {
       if (url.startsWith('/tg/') || url === '/tg') {
-        reply.header('Content-Security-Policy', CSP.replace("frame-ancestors 'none'", 'frame-ancestors https://web.telegram.org https://*.telegram.org'));
+        // скрипт Telegram WebApp нужен только Mini App
+        reply.header('Content-Security-Policy', CSP
+          .replace("script-src 'self'", "script-src 'self' https://telegram.org")
+          .replace("frame-ancestors 'none'", 'frame-ancestors https://web.telegram.org https://*.telegram.org'));
         reply.removeHeader('x-frame-options');
       } else {
         reply.header('Content-Security-Policy', CSP);
@@ -95,7 +104,11 @@ async function buildApp(opts = {}) {
     if (err.statusCode === 429) return reply.code(429).send({ error: { code: 'rate_limited', message: (err.error && err.error.message) || 'Слишком много запросов' } });
     if (err.validation || err.code === 'FST_ERR_CTP_INVALID_JSON_BODY' || err.statusCode === 400) return sendError(reply, 400, 'validation', 'Некорректный запрос');
     if (err.statusCode === 413) return sendError(reply, 413, 'validation', 'Слишком большой запрос');
-    log.error({ err: err.message, stack: err.stack, url: request.url }, 'unhandled');
+    if (err.statusCode === 415) return sendError(reply, 415, 'validation', 'Неподдерживаемый формат запроса — нужен JSON');
+    if (err.statusCode >= 400 && err.statusCode < 500) return sendError(reply, err.statusCode, 'validation', 'Некорректный запрос');
+    // в журнал — без токенов из пути (приглашения, вебхук)
+    const safeUrl = String(request.url).replace(/(\/api\/invites\/|\/tg\/webhook\/)[^/?#]+/g, '$1***').split('?')[0];
+    log.error({ err: err.message, stack: err.stack, url: safeUrl }, 'unhandled');
     return sendError(reply, 500, 'internal', 'Внутренняя ошибка сервера');
   });
   app.setNotFoundHandler((request, reply) => {
@@ -106,10 +119,11 @@ async function buildApp(opts = {}) {
   // Статика: только public/, shared/mask.js и браузерная сборка WebAuthn
   await app.register(require('@fastify/static'), { root: path.join(ROOT, 'public'), index: ['index.html'], dotfiles: 'deny' });
   const fileRoute = (url, file, type) => {
+    const body = fs.existsSync(file) ? fs.readFileSync(file) : null; // читаем один раз при старте
     app.get(url, async (request, reply) => {
-      if (!fs.existsSync(file)) return reply.code(404).send('Не найдено');
+      if (!body) return reply.code(404).send('Не найдено');
       reply.header('Cache-Control', 'public, max-age=300');
-      return reply.type(type).send(fs.readFileSync(file));
+      return reply.type(type).send(body);
     });
   };
   fileRoute('/shared/mask.js', path.join(ROOT, 'shared', 'mask.js'), 'application/javascript; charset=utf-8');
@@ -118,8 +132,9 @@ async function buildApp(opts = {}) {
 
   // Маршруты
   await auth.routes(app, { getBotUsername: () => (telegram && telegram.getBotUsername ? telegram.getBotUsername() : null) });
-  const runsApi = await runRoutes(app, { db, auth, orch, events, telegram, config, audit, importLegacy });
-  await adminRoutes(app, { db, auth, skills, audit });
+  let tgCtx = null;
+  const runsApi = await runRoutes(app, { db, auth, orch, events, telegram, telegramCtx: () => tgCtx, config, audit, importLegacy });
+  await adminRoutes(app, { db, auth, skills, audit, onRevoke: () => events.recheckAll() });
 
   if (telegram && telegram.register) {
     const ctx = {
@@ -132,7 +147,11 @@ async function buildApp(opts = {}) {
       bus: events.bus,
       audit,
       sendError,
+      stepup: auth.stepup(),
+      approveRun: (runId, userId, removeSteps) => orch.approve(runId, { userId, via: 'telegram', removeSteps }),
+      revoked: () => events.recheckAll(),
     };
+    tgCtx = ctx;
     await telegram.register(app, ctx);
     app.addHook('onReady', async () => { if (telegram.init && opts.telegramInit !== false) telegram.init(ctx).catch((e) => log.warn({ err: e.message }, 'telegram init failed')); });
   }
@@ -160,6 +179,7 @@ async function start() {
     const force = setTimeout(() => process.exit(0), 8000);
     try { await app.close(); db.close(); } finally { clearTimeout(force); process.exit(0); }
   };
+  process.on('unhandledRejection', (e) => app.log.error({ err: e && e.message, stack: e && e.stack }, 'unhandled rejection'));
   process.on('SIGTERM', () => shutdown('SIGTERM'));
   process.on('SIGINT', () => shutdown('SIGINT'));
 }

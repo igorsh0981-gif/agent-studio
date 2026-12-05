@@ -18,6 +18,8 @@ const LINK_CODE_TTL_MS = 10 * 60 * 1000;
 const LINK_ATTEMPTS_MAX = 10; // неудачных попыток привязки с одного Telegram-аккаунта
 const LINK_ATTEMPTS_WINDOW_MS = 15 * 60 * 1000;
 const TG_DOCUMENT_MAX_BYTES = 45 * 1024 * 1024; // лимит Bot API — 50 МБ, оставляем запас
+const APPROVAL_TTL_MS = 12 * 3600 * 1000; // кнопка «Утвердить» в чате действует 12 часов
+const APPROVE_CONFIRM_TTL_MS = 10 * 60 * 1000; // подтверждение, запрошенное из Mini App, — 10 минут
 
 const ARTIFACT_MIME = {
   md: 'text/markdown',
@@ -59,6 +61,7 @@ function safeEqual(a, b) {
 
 const apiBase = () => (process.env.TELEGRAM_API_BASE || 'https://api.telegram.org').replace(/\/+$/, '');
 const trimOrigin = (o) => String(o || '').replace(/\/+$/, '');
+const json = (v) => { try { return typeof v === 'string' ? JSON.parse(v) : v; } catch { return null; } };
 const strOrNull = (v) => (typeof v === 'string' && v ? v : null);
 
 /** Текст для plain-text сообщения: без управляющих символов и bidi-переключателей, с ограничением длины. */
@@ -316,7 +319,98 @@ function replyStart(ctx, msg) {
   }
 }
 
+// ───────────────────────── утверждение плана в чате ─────────────────────────
+// Утверждение из Telegram требует свежего действия владельца аккаунта: нажатия кнопки в чате бота.
+// Это нажатие (callback_query) присылают серверы Telegram на вебхук с секретом — подделать его,
+// имея только cookie сессии Mini App, нельзя. Кнопка одноразовая, привязана к прогону и версии плана.
+
+const planHash = (planJson) => sha256hex(String(planJson || ''));
+
+function createApproval(ctx, run, userId, removeSteps, ttlMs) {
+  const nonce = crypto.randomBytes(18).toString('base64url'); // 24 символа: callback_data ≤ 64 байт
+  const t = Date.now();
+  ctx.db.prepare(`INSERT INTO tg_approvals(nonce_hash, run_id, user_id, plan_hash, remove_steps, created_at, expires_at)
+    VALUES (?,?,?,?,?,?,?)`).run(sha256hex(nonce), run.id, userId, planHash(run.plan),
+    removeSteps && removeSteps.length ? JSON.stringify(removeSteps) : null, new Date(t).toISOString(), new Date(t + ttlMs).toISOString());
+  return nonce;
+}
+
+function approvalKeyboard(nonce, url) {
+  const rows = [[
+    { text: '✅ Утвердить план', callback_data: `ap:${nonce}` },
+    { text: '✖ Не сейчас', callback_data: `rj:${nonce}` },
+  ]];
+  if (url) rows.push([{ text: 'Открыть план', web_app: { url } }]);
+  return { inline_keyboard: rows };
+}
+
+/**
+ * Запрос подтверждения из Mini App: бот присылает сообщение с кнопкой, утверждение — после нажатия.
+ * @returns {Promise<{ok:boolean, reason?:string}>}
+ */
+async function requestApproval(ctx, { run, userId, removeSteps }) {
+  const token = ctx.config && ctx.config.botToken;
+  if (!token) return { ok: false, reason: TEXT.botOff };
+  const link = ctx.db.prepare('SELECT chat_id FROM telegram_links WHERE user_id = ?').get(userId);
+  if (!link) return { ok: false, reason: TEXT.notLinked };
+  const nonce = createApproval(ctx, run, userId, removeSteps, APPROVE_CONFIRM_TTL_MS);
+  const plan = json(run.plan) || {};
+  const total = Array.isArray(plan.steps) ? plan.steps.length : 0;
+  const n = total - (removeSteps ? removeSteps.length : 0);
+  let text = `Подтвердите утверждение плана «${plain(run.title, 200)}»: ${n} ${plural(n, 'шаг', 'шага', 'шагов')}`;
+  if (removeSteps && removeSteps.length) text += ` (убрано ${removeSteps.length})`;
+  text += '.\nКнопка действует 10 минут.';
+  await tgCall(token, 'sendMessage', { chat_id: link.chat_id, text, reply_markup: approvalKeyboard(nonce) });
+  return { ok: true };
+}
+
+function answerCb(ctx, cq, text) {
+  return sendLater(ctx, 'answerCallbackQuery', { callback_query_id: cq.id, text: String(text || '').slice(0, 190) });
+}
+
+async function handleCallback(ctx, cq) {
+  const m = /^(ap|rj):([A-Za-z0-9_-]{16,64})$/.exec(String(cq.data || ''));
+  if (!m || !cq.from || !Number.isSafeInteger(cq.from.id)) return answerCb(ctx, cq, '');
+  const msg = cq.message;
+  if (msg && msg.chat && msg.chat.type !== 'private') return answerCb(ctx, cq, 'Подтверждение возможно только в личном чате');
+  const db = ctx.db;
+  const row = db.prepare('SELECT * FROM tg_approvals WHERE nonce_hash = ?').get(sha256hex(m[2]));
+  if (!row || row.used_at || Date.parse(row.expires_at) < Date.now()) return answerCb(ctx, cq, 'Кнопка устарела — откройте план в студии');
+  const link = db.prepare(
+    "SELECT l.tg_user_id FROM telegram_links l JOIN users u ON u.id = l.user_id WHERE l.user_id = ? AND u.status = 'active'",
+  ).get(row.user_id);
+  if (!link || Number(link.tg_user_id) !== Number(cq.from.id)) return answerCb(ctx, cq, 'Это подтверждение не для вашего аккаунта');
+  const claimed = db.prepare('UPDATE tg_approvals SET used_at = ? WHERE nonce_hash = ? AND used_at IS NULL').run(new Date().toISOString(), row.nonce_hash);
+  if (claimed.changes !== 1) return answerCb(ctx, cq, 'Кнопка уже использована');
+  const clearKeyboard = (suffix) => {
+    if (msg && msg.chat && msg.message_id) {
+      sendLater(ctx, 'editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text: `${plain(msg.text, 3500)}\n\n${suffix}` });
+    }
+  };
+  if (m[1] === 'rj') { clearKeyboard('Отложено. Утвердить можно в студии.'); return answerCb(ctx, cq, 'Хорошо, план ждёт утверждения'); }
+  const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(row.run_id);
+  if (!run || run.status !== 'awaiting_approval' || planHash(run.plan) !== row.plan_hash) {
+    clearKeyboard('План уже изменился или утверждён.');
+    return answerCb(ctx, cq, 'План изменился или уже утверждён — откройте его в студии');
+  }
+  try {
+    await ctx.approveRun(run.id, row.user_id, row.remove_steps ? JSON.parse(row.remove_steps) : []);
+    ctx.audit(row.user_id, 'run.approved', run.id, { via: 'telegram', confirmed: 'callback' }, null);
+    clearKeyboard('✅ План утверждён, команда приступила к работе.');
+    return answerCb(ctx, cq, 'План утверждён');
+  } catch (err) {
+    const text = err && err.status && err.status < 500 ? err.message : 'Не удалось утвердить план, попробуйте в студии';
+    clearKeyboard(`Не утверждено: ${plain(text, 300)}`);
+    return answerCb(ctx, cq, text);
+  }
+}
+
 function handleUpdate(ctx, update) {
+  if (update && typeof update === 'object' && update.callback_query) {
+    Promise.resolve().then(() => handleCallback(ctx, update.callback_query))
+      .catch((err) => logWarn(ctx, err, 'telegram: ошибка обработки нажатия кнопки'));
+    return;
+  }
   const msg = update && typeof update === 'object' ? update.message : null;
   if (!msg || typeof msg.text !== 'string') return;
   const { chat, from } = msg;
@@ -341,7 +435,7 @@ function planReadyText(run) {
   if (run.estimate && run.estimate.lowUsd != null && run.estimate.highUsd != null) {
     text += `, оценка $${money(run.estimate.lowUsd)}–${money(run.estimate.highUsd)}`;
   }
-  return `${text}\nОткройте, чтобы утвердить.`;
+  return `${text}\nУтвердите кнопкой ниже или откройте план, чтобы убрать шаги.`;
 }
 
 const doneText = (run) => `Готово: «${plain(run.title, 200)}», стоимость $${money(run.costUsd)}`;
@@ -365,11 +459,17 @@ async function notifyRun(ctx, kind, payload) {
   if (!link) return;
   const spec = NOTIFY[kind];
   const url = `${trimOrigin(ctx.config.origin)}/tg/#run=${encodeURIComponent(String(run.id))}`;
+  let markup = webAppMarkup(spec.button, url);
+  if (kind === 'run:plan_ready' && ctx.approveRun) {
+    // кнопка «Утвердить» прямо в чате — только для владельца прогона
+    const raw = ctx.db.prepare("SELECT id, plan, user_id, status FROM runs WHERE id = ? AND status = 'awaiting_approval'").get(String(run.id));
+    if (raw && raw.user_id === userId) markup = approvalKeyboard(createApproval(ctx, raw, userId, null, APPROVAL_TTL_MS), url);
+  }
   await tgCall(token, 'sendMessage', {
     chat_id: link.chat_id,
     text: spec.text(run),
     link_preview_options: { is_disabled: true },
-    reply_markup: webAppMarkup(spec.button, url),
+    reply_markup: markup,
   });
 }
 
@@ -411,9 +511,9 @@ async function init(ctx) {
   } else {
     try {
       await tgCall(token, 'setWebhook', {
-        url: `${origin}/tg/webhook/${cfg.webhookSecret}`,
+        url: `${origin}/tg/webhook`, // секрет — только в заголовке X-Telegram-Bot-Api-Secret-Token, не в пути (пути пишутся в журналы)
         secret_token: cfg.webhookSecret,
-        allowed_updates: ['message'],
+        allowed_updates: ['message', 'callback_query'],
       });
     } catch (err) { logWarn(ctx, err, 'telegram: setWebhook не выполнен'); }
   }
@@ -444,11 +544,11 @@ async function register(app, ctx) {
   const fail = (reply, status, code, message) => { ctx.sendError(reply, status, code, message); return reply; };
   if (cfg().botToken) subscribe(ctx);
 
-  // Вебхук бота. Секрет сверяется и в пути, и в заголовке; Telegram-у всегда быстро отвечаем 200.
-  app.post('/tg/webhook/:secret', async (request, reply) => {
+  // Вебхук бота. Секрет сверяется по заголовку; Telegram-у всегда быстро отвечаем 200.
+  const onWebhook = async (request, reply) => {
     const { botToken, webhookSecret } = cfg();
     if (!botToken || !webhookSecret
-      || !safeEqual(request.params.secret, webhookSecret)
+      || (request.params && request.params.secret !== undefined && !safeEqual(request.params.secret, webhookSecret))
       || !safeEqual(request.headers['x-telegram-bot-api-secret-token'], webhookSecret)) {
       return fail(reply, 404, 'not_found', 'Не найдено');
     }
@@ -458,10 +558,12 @@ async function register(app, ctx) {
       logWarn(ctx, err, 'telegram: ошибка обработки обновления');
     }
     return reply.code(200).send({ ok: true });
-  });
+  };
+  app.post('/tg/webhook', onWebhook);
+  app.post('/tg/webhook/:secret', onWebhook); // старый адрес — до перерегистрации вебхука при старте
 
   // Вход в Mini App по initData. Сессии нет — CSRF не нужен; rate limit — на стороне ядра.
-  app.post('/api/tg/auth', async (request, reply) => {
+  app.post('/api/tg/auth', { config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     const { botToken } = cfg();
     if (!botToken) return fail(reply, 503, 'internal', 'Вход через Telegram не настроен на сервере');
     const initData = request.body && request.body.initData;
@@ -484,14 +586,15 @@ async function register(app, ctx) {
       db.prepare('UPDATE telegram_links SET tg_username = ? WHERE user_id = ?').run(v.user.username, user.id);
     }
     const ua = String(request.headers['user-agent'] || '').slice(0, 300);
-    const { csrf } = await ctx.issueSession(reply, user.id, { via: 'telegram', ip: request.ip, ua });
-    ctx.audit(user.id, 'telegram.auth', String(v.user.id), {}, request.ip);
+    const { csrf } = await ctx.issueSession(reply, user.id, { via: 'telegram', ip: request.clientIp, ua });
+    ctx.audit(user.id, 'telegram.auth', String(v.user.id), {}, request.clientIp);
     reply.header('cache-control', 'no-store');
     return { user: ctx.publicUser(user), csrf };
   });
 
   // Одноразовый код привязки (в БД — только sha256), 10 минут.
-  app.post('/api/me/telegram/link', { preHandler: ctx.requireUser }, async (request, reply) => {
+  // Привязка Telegram — новый способ входа: требует повторного подтверждения (step-up)
+  app.post('/api/me/telegram/link', { preHandler: [ctx.requireUser, ...(ctx.stepup ? [ctx.stepup] : [])] }, async (request, reply) => {
     if (!cfg().botToken) return fail(reply, 503, 'internal', TEXT.botOff);
     const bot = await ensureBotUsername(ctx);
     if (!bot) return fail(reply, 503, 'internal', TEXT.botUnavailable);
@@ -506,7 +609,7 @@ async function register(app, ctx) {
       db.prepare('INSERT INTO link_codes (code_hash, user_id, expires_at, used_at) VALUES (?, ?, ?, NULL)')
         .run(sha256hex(code), userId, expiresAt);
     })();
-    ctx.audit(userId, 'telegram.link_code', null, { expiresAt }, request.ip);
+    ctx.audit(userId, 'telegram.link_code', null, { expiresAt }, request.clientIp);
     reply.header('cache-control', 'no-store');
     return { code, deepLink: `https://t.me/${bot}?start=link_${code}`, expiresAt };
   });
@@ -515,8 +618,9 @@ async function register(app, ctx) {
     const userId = request.user.id;
     const link = db.prepare('SELECT tg_user_id, chat_id FROM telegram_links WHERE user_id = ?').get(userId);
     db.prepare('DELETE FROM telegram_links WHERE user_id = ?').run(userId);
+    if (ctx.revoked) ctx.revoked(); // потоки событий, открытые из Mini App, закрываются
     if (link) {
-      ctx.audit(userId, 'telegram.unlink', String(link.tg_user_id), {}, request.ip);
+      ctx.audit(userId, 'telegram.unlink', String(link.tg_user_id), {}, request.clientIp);
       if (cfg().botToken) sendLater(ctx, 'sendMessage', { chat_id: link.chat_id, text: TEXT.unlinked });
     }
     return { ok: true };
@@ -555,7 +659,7 @@ async function register(app, ctx) {
         ? 'Бот не может написать вам: разблокируйте его в Telegram и попробуйте снова'
         : 'Telegram не принял файл, попробуйте позже');
     }
-    ctx.audit(request.user.id, 'telegram.send_artifact', String(art.id != null ? art.id : artifactId), { name: plain(art.name, 200), kind }, request.ip);
+    ctx.audit(request.user.id, 'telegram.send_artifact', String(art.id != null ? art.id : artifactId), { name: plain(art.name, 200), kind }, request.clientIp);
     return { ok: true };
   });
 }
@@ -566,6 +670,8 @@ module.exports = {
   init,
   getBotUsername,
   register,
+  requestApproval,
+  handleUpdate,
   // для тестов
   _internal: { safeFileName, plural, money, planReadyText, doneText, failedText, generateLinkCode, linkAttempts },
 };
