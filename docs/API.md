@@ -7,8 +7,8 @@
 - Сессия — cookie `sid` (httpOnly, SameSite=Strict, Secure в production). Клиент её не читает.
 - Любой не-GET запрос к `/api/**` от залогиненного пользователя несёт заголовок `X-CSRF-Token: <csrf>`. `csrf` приходит в ответах `GET /api/auth/state`, `POST /api/auth/login`, `.../verify`, `POST /api/setup`, `POST /api/invites/:token/accept`, `POST /api/tg/auth`.
 - Ошибки: HTTP 4xx/5xx и тело `{ "error": { "code": "<код>", "message": "<текст по-русски для пользователя>" } }`. Коды: `unauthorized`, `forbidden`, `csrf`, `not_found`, `validation`, `rate_limited`, `locked`, `stepup_required`, `budget_exceeded`, `conflict`, `setup_done`, `internal`.
-- `stepup_required` (HTTP 403) означает: нужно свежее подтверждение биометрией (passkey) — `POST /api/auth/stepup/options` → `navigator.credentials.get` → `POST /api/auth/stepup/verify`, затем повторить исходный запрос. Подтверждение действует 5 минут. Если у пользователя нет ни одного passkey, вместо него в тело исходного запроса кладётся `"password": "<пароль>"`.
-- Маскирование: клиент ОБЯЗАН прогнать текст задачи через `shared/mask.js` до отправки (`mask(text, state)`), хранить `state` в `localStorage` под ключом `mask:<runId>` (до создания run — во временном ключе, затем переложить) и при показе/скачивании подставлять значения обратно (`unmask`). Сервер повторно маскирует всё, что уходит в Anthropic API (второй слой). Токены имеют вид `[КАРТА-1]`, `[ТЕЛЕФОН-2]` и т. п.
+- `stepup_required` (HTTP 403) означает: нужно свежее подтверждение. В теле ошибки есть `error.method`: `"passkey"` — `POST /api/auth/stepup/options` → `navigator.credentials.get` → `POST /api/auth/stepup/verify`, затем повторить исходный запрос (подтверждение действует 5 минут); `"password"` — у пользователя нет ни одного passkey, нужно повторить исходный запрос с `"password": "<пароль>"` в теле. Неверный пароль даёт снова 403 `stepup_required` с `message: "Неверный пароль"`.
+- Маскирование: клиент ОБЯЗАН прогнать через `shared/mask.js` до отправки любой свободный текст — задачу, `feedback` для replan, `note` для rerun (`mask(text, state)` → `{ text, state, found }`, где `found: [{ type, token, label }]`, а `summarize(found)` даёт строку вида «1 номер карты, 1 телефон»). `state` (`{ v: 1, map, rev, counters }`) хранится в `localStorage` под ключом `mask:<runId>` (до создания run — во временном ключе, затем переложить) и при показе/скачивании значения подставляются обратно (`unmask`). Сервер повторно маскирует всё, что уходит в Anthropic API (второй слой; новые находки получают токены вида `[ТИП-S1]`). Токены имеют вид `[КАРТА-1]`, `[ТЕЛЕФОН-2]` и т. п.
 
 ## Объекты
 
@@ -21,14 +21,17 @@ Run       { id, title, task, mode: "auto"|"manual"|"single", depth: "quick"|"sta
             agents: [agentId]|null, visibility: "private"|"team",
             status: "planning"|"awaiting_approval"|"running"|"done"|"failed"|"stopped"|"rejected",
             plan: Plan|null, estimate: {lowUsd, highUsd}|null, costUsd,
-            owner: {id, name}, createdAt, updatedAt, approvedAt, approvedVia, finishedAt, error }
+            owner: {id, name}, createdAt, updatedAt, approvedAt, approvedVia, finishedAt, error,
+            legacy: boolean }   // legacy=true — прогон импортирован из архива v4 (только чтение)
 Plan      { summary, excluded: [{agent, reason}], steps: [PlanStep] }
 PlanStep  { id: "s1", agent, title, instructions, dependsOn: ["s0"], artifacts: [string], criteria: [string] }
-Step      { id, runId, idx, agent, title, status: "pending"|"running"|"review"|"rework"|"accepted"|"failed"|"skipped",
-            round, model, dependsOn, costUsd, tokensIn, tokensOut, review: {accepted, remarks:[string], summary}|null,
-            startedAt, finishedAt }
+Step      { id, runId, planId, idx, agent, title, status: "pending"|"running"|"review"|"rework"|"accepted"|"failed"|"skipped",
+            round, model, dependsOn, criteria: [string], costUsd, tokensIn, tokensOut,
+            review: {accepted, remarks:[string], summary}|null, startedAt, finishedAt }
+          // planId — id шага в плане ("s1"); id — внутренний id шага прогона. dependsOn ссылается на planId.
 Artifact  { id, runId, stepId, key, name, kind: "md"|"html"|"yaml"|"csv"|"txt", version, createdAt, content? }
 Event     { id, runId, ts, type, data }   // см. «События»
+Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt|null, revokedAt|null, createdBy: "<имя>"|null }
 ```
 
 ## Первичная настройка и вход
@@ -86,21 +89,22 @@ Event     { id, runId, ts, type, data }   // см. «События»
 
 ## События (SSE `GET /api/runs/:id/events`)
 
-Формат: `id: <eventId>\nevent: <type>\ndata: <JSON>\n\n`. При подключении сервер повторяет события после `Last-Event-ID` (или все, если заголовка нет), затем шлёт новые. Пинг `event: ping` каждые 20 с.
+Формат: `id: <eventId>\nevent: <type>\ndata: <JSON>\n\n`. В каждом `data`-объекте есть `ts` (время события, ISO 8601). При подключении сервер повторяет события после `Last-Event-ID` (или все, если заголовка нет) — у повторённых событий `replay: true`; затем шлёт `event: sync` с `{ lastId, ts }` (дальше идут только живые события — клиент включает звуки и анимации после `sync`). Пинг `event: ping` каждые 20 с. При остановке сервера поток закрывается; клиент переподключается с `Last-Event-ID`.
 
 | type | data |
 |---|---|
 | `run.status` | `{ status, error? }` |
-| `plan.ready` | `{ plan, estimate }` |
-| `step.status` | `{ stepId, status, round }` |
+| `plan.ready` | `{ plan, estimate, title }` — `title` — короткое название прогона от JARVIS |
+| `step.status` | `{ stepId, status, round }`; при старте прогона для каждого шага ещё `planId, agent, title` |
 | `step.delta` | `{ stepId, text }` — куски потокового ответа агента (НЕ сохраняются и не повторяются при переподключении) |
 | `step.output` | `{ stepId, round, agent, text }` — полный ответ агента после завершения раунда (сохраняется; при переподключении/открытии из архива именно он восстанавливает чат) |
 | `step.added` | `{ step: Step }` — JARVIS добавил шаг по ходу прогона (например, исправление кода после ревью) |
-| `step.review` | `{ stepId, accepted, remarks, summary, round }` |
+| `step.review` | `{ stepId, accepted, remarks, summary, round, forced }` — `forced: true`, если шаг принят принудительно после исчерпания раундов доработки |
 | `artifact` | `{ artifact }` (без content) |
 | `cost` | `{ runCostUsd, stepId, stepCostUsd }` |
 | `log` | `{ text, level: "info"\|"warn"\|"error", agent? }` — журнал JARVIS |
-| `run.done` | `{ summary, costUsd }` |
+| `run.done` | `{ summary, costUsd, status }` — `status`: `done` или `failed` |
+| `sync` | `{ lastId, ts }` — конец повтора истории (не сохраняется) |
 
 ## Кабинет администратора (роль admin; изменяющие запросы — step-up)
 
@@ -108,15 +112,15 @@ Event     { id, runId, ts, type, data }   // см. «События»
 |---|---|---|
 | GET | `/api/admin/users` | → `{ users: [User] }` |
 | PATCH | `/api/admin/users/:id` | `{ role?, status?, monthlyBudgetUsd?, name? }` → `{ user }` |
-| GET | `/api/admin/invites` | → `{ invites: [{id, email, role, createdAt, expiresAt, usedAt, createdBy}] }` |
+| GET | `/api/admin/invites` | → `{ invites: [Invite] }`, новые сверху, до 200 |
 | POST | `/api/admin/invites` | `{ email, role, monthlyBudgetUsd? }` → `{ invite, link }` (ссылка показывается один раз, срок 72 ч) |
-| DELETE | `/api/admin/invites/:id` | → `{ ok }` |
+| DELETE | `/api/admin/invites/:id` | → `{ ok }` (отзыв: ставит `revokedAt`, ссылка перестаёт работать) |
 | GET | `/api/admin/usage?month=YYYY-MM` | → `{ month, totalUsd, byUser: [{userId, name, costUsd, runs}], byModel: [{model, costUsd, tokensIn, tokensOut}] }` |
-| GET | `/api/admin/audit?limit=100&before=<id>` | → `{ items: [{id, ts, user, action, target, ip, details}] }` |
+| GET | `/api/admin/audit?limit=100&before=<id>` | → `{ items: [{id, ts, user: {id, name, email}\|null, action, target, ip, details: object\|null}] }`, новые сверху |
 | GET | `/api/admin/skills` | → `{ skills: [{agent, name, source: "db"\|"bundle"\|"builtin", version, bytes, updatedAt}] }` |
 | GET | `/api/admin/skills/:agent` | → `{ agent, content, source, version }` |
 | PUT | `/api/admin/skills/:agent` | `{ content }` → `{ ok, version }` |
-| GET/PUT | `/api/admin/settings` | `{ globalMonthlyBudgetUsd, defaultUserBudgetUsd }` |
+| GET/PUT | `/api/admin/settings` | `{ globalMonthlyBudgetUsd, defaultUserBudgetUsd }`. `globalMonthlyBudgetUsd: null` — общего лимита нет. |
 
 ## Telegram
 
