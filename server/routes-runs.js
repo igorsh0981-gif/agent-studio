@@ -1,0 +1,159 @@
+'use strict';
+const { sendError, HttpError, json } = require('./util');
+const { publicAgents } = require('./agents');
+
+function canRead(user, run) {
+  return run && (run.user_id === user.id || run.visibility === 'team' || user.role === 'admin');
+}
+function canWrite(user, run) {
+  return run && (run.user_id === user.id || user.role === 'admin');
+}
+
+async function runRoutes(app, { db, auth, orch, events, telegram, config, audit, importLegacy }) {
+  const { requireUser } = auth;
+  const getRun = (id) => (typeof id === 'string' && id.length <= 64 ? db.prepare('SELECT * FROM runs WHERE id = ?').get(id) : null);
+  const notFound = (reply) => sendError(reply, 404, 'not_found', 'Прогон не найден');
+  const handle = (reply, e) => {
+    if (e instanceof HttpError) return sendError(reply, e.status, e.code, e.message);
+    throw e;
+  };
+  const noViewer = async (request, reply) => {
+    if (request.user.role === 'viewer') return sendError(reply, 403, 'forbidden', 'У наблюдателя нет права запускать агентов');
+  };
+
+  app.get('/api/agents', { preHandler: requireUser }, async () => ({ agents: publicAgents() }));
+
+  app.get('/api/runs', { preHandler: requireUser }, async (request) => {
+    if (importLegacy) importLegacy();
+    const u = request.user;
+    const scope = ['mine', 'team', 'all'].includes(request.query.scope) ? request.query.scope : 'mine';
+    let rows;
+    if (scope === 'all' && u.role === 'admin') rows = db.prepare('SELECT * FROM runs ORDER BY created_at DESC LIMIT 100').all();
+    else if (scope === 'team') rows = db.prepare("SELECT * FROM runs WHERE visibility = 'team' OR user_id = ? ORDER BY created_at DESC LIMIT 100").all(u.id);
+    else rows = db.prepare('SELECT * FROM runs WHERE user_id = ? ORDER BY created_at DESC LIMIT 100').all(u.id);
+    return { runs: rows.map((r) => orch.publicRun(r, false)) };
+  });
+
+  app.post('/api/runs', { preHandler: [requireUser, noViewer], config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
+    try {
+      const run = orch.create(request.user, request.body || {});
+      audit(request.user.id, 'run.created', run.id, { mode: run.mode, depth: run.depth }, request.ip);
+      return { run: orch.publicRun(run) };
+    } catch (e) { return handle(reply, e); }
+  });
+
+  app.get('/api/runs/:id', { preHandler: requireUser }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canRead(request.user, run)) return notFound(reply);
+    const steps = db.prepare('SELECT * FROM steps WHERE run_id = ? ORDER BY idx').all(run.id).map(orch.publicStep);
+    const artifacts = db.prepare('SELECT id, run_id, step_id, key, name, kind, version, created_at FROM artifacts WHERE run_id = ? ORDER BY created_at').all(run.id)
+      .map((a) => ({ id: a.id, runId: a.run_id, stepId: a.step_id, key: a.key, name: a.name, kind: a.kind, version: a.version, createdAt: a.created_at }));
+    return { run: orch.publicRun(run), steps, artifacts };
+  });
+
+  app.get('/api/runs/:id/events', { preHandler: requireUser, config: { rateLimit: false } }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canRead(request.user, run)) return notFound(reply);
+    events.subscribe(request, reply, run.id);
+  });
+
+  app.post('/api/runs/:id/approve', { preHandler: [requireUser, noViewer] }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canWrite(request.user, run)) return notFound(reply);
+    const body = request.body || {};
+    const via = body.via === 'telegram' ? 'telegram' : 'web';
+    if (via === 'telegram') {
+      if (request.session.via !== 'telegram' || !telegram || !telegram.validateInitData) return sendError(reply, 403, 'forbidden', 'Подтверждение через Telegram доступно только в Mini App');
+      const v = telegram.validateInitData(String(body.initData || ''), config.telegram.botToken, 3600);
+      const link = v.ok && db.prepare('SELECT * FROM telegram_links WHERE user_id = ?').get(request.user.id);
+      if (!v.ok || !link || Number(link.tg_user_id) !== Number(v.user.id)) return sendError(reply, 403, 'forbidden', 'Подтверждение Telegram не прошло проверку — откройте Mini App заново');
+    } else {
+      const s = await auth.checkStepup(request);
+      if (!s.ok) return reply.code(403).send({ error: { code: 'stepup_required', message: s.message, method: s.needPassword ? 'password' : 'passkey' } });
+    }
+    try {
+      const updated = await orch.approve(run.id, { userId: request.user.id, via, removeSteps: body.removeSteps });
+      audit(request.user.id, 'run.approved', run.id, { via, removed: body.removeSteps || [] }, request.ip);
+      return { run: orch.publicRun(updated) };
+    } catch (e) { return handle(reply, e); }
+  });
+
+  for (const action of ['replan', 'reject', 'stop']) {
+    app.post(`/api/runs/:id/${action}`, { preHandler: [requireUser, noViewer] }, async (request, reply) => {
+      const run = getRun(request.params.id);
+      if (!canWrite(request.user, run)) return notFound(reply);
+      try {
+        const r = action === 'replan' ? orch.replan(run.id, (request.body || {}).feedback) : orch[action](run.id);
+        audit(request.user.id, `run.${action}`, run.id, {}, request.ip);
+        return { run: orch.publicRun(r) };
+      } catch (e) { return handle(reply, e); }
+    });
+  }
+
+  app.post('/api/runs/:id/steps/:stepId/rerun', { preHandler: [requireUser, noViewer] }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canWrite(request.user, run)) return notFound(reply);
+    try {
+      const r = orch.rerun(run.id, request.params.stepId, (request.body || {}).note);
+      audit(request.user.id, 'run.rerun_step', run.id, { stepId: request.params.stepId }, request.ip);
+      return { run: orch.publicRun(r) };
+    } catch (e) { return handle(reply, e); }
+  });
+
+  app.patch('/api/runs/:id', { preHandler: requireUser }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!run || run.user_id !== request.user.id) return notFound(reply);
+    const v = (request.body || {}).visibility;
+    if (!['private', 'team'].includes(v)) return sendError(reply, 400, 'validation', 'Видимость: private или team');
+    db.prepare('UPDATE runs SET visibility = ? WHERE id = ?').run(v, run.id);
+    return { run: orch.publicRun(getRun(run.id)) };
+  });
+
+  app.delete('/api/runs/:id', { preHandler: [requireUser, auth.stepup()] }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canWrite(request.user, run)) return notFound(reply);
+    if (['planning', 'running'].includes(run.status)) return sendError(reply, 409, 'conflict', 'Сначала остановите прогон');
+    db.prepare('DELETE FROM runs WHERE id = ?').run(run.id);
+    audit(request.user.id, 'run.deleted', run.id, { title: run.title }, request.ip);
+    return { ok: true };
+  });
+
+  const artifactForUser = (user, id) => {
+    if (typeof id !== 'string' || id.length > 64) return null;
+    const a = db.prepare('SELECT * FROM artifacts WHERE id = ?').get(id);
+    if (!a) return null;
+    return canRead(user, getRun(a.run_id)) ? a : null;
+  };
+  const publicArtifact = (a, withContent) => ({
+    id: a.id, runId: a.run_id, stepId: a.step_id, key: a.key, name: a.name, kind: a.kind, version: a.version, createdAt: a.created_at,
+    ...(withContent ? { content: a.content } : {}),
+  });
+
+  app.get('/api/artifacts/:id', { preHandler: requireUser }, async (request, reply) => {
+    const a = artifactForUser(request.user, request.params.id);
+    if (!a) return sendError(reply, 404, 'not_found', 'Артефакт не найден');
+    return { artifact: publicArtifact(a, true) };
+  });
+
+  app.get('/api/runs/:id/bundle', { preHandler: requireUser }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canRead(request.user, run)) return notFound(reply);
+    const arts = db.prepare('SELECT * FROM artifacts WHERE run_id = ? ORDER BY created_at').all(run.id);
+    return { run: orch.publicRun(run), artifacts: arts.map((a) => publicArtifact(a, true)) };
+  });
+
+  // HTML-прототип в изолированном origin: CSP sandbox запрещает доступ к cookie и API студии
+  app.get('/proto/:id', { preHandler: requireUser }, async (request, reply) => {
+    const a = artifactForUser(request.user, request.params.id);
+    if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
+    reply.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com data:; img-src data: blob:; media-src data: blob:; frame-ancestors 'self'");
+    reply.header('X-Frame-Options', 'SAMEORIGIN');
+    reply.header('Cache-Control', 'no-store');
+    return reply.type('text/html; charset=utf-8').send(a.content);
+  });
+
+  return { artifactForUser: (user, id) => { const a = artifactForUser(user, id); return a ? publicArtifact(a, true) : null; }, canRead };
+}
+
+module.exports = { runRoutes, canRead, canWrite };
+void json;

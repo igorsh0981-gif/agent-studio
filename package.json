@@ -1,12 +1,32 @@
 {
-  "name": "agent-studio-milliy",
-  "version": "4.0.0",
-  "description": "Multi-Agent Studio для Milliy 3.0 / NBU",
-  "main": "server.js",
+  "name": "agent-studio",
+  "version": "5.0.0",
+  "private": true,
+  "description": "Agent Studio v5 — оркестратор JARVIS и агенты-скиллы для Milliy 3.0 / НБУ",
+  "main": "server/index.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server/index.js",
+    "dev": "node --watch server/index.js",
+    "test": "node --test test/",
+    "test:e2e": "playwright test",
+    "mock:llm": "node scripts/mock-anthropic.js",
+    "skills:pack": "node scripts/pack-skills.js"
   },
   "engines": {
-    "node": ">=18"
+    "node": "22.x"
+  },
+  "dependencies": {
+    "@fastify/cookie": "11.1.5",
+    "@fastify/helmet": "13.2.1",
+    "@fastify/rate-limit": "11.3.0",
+    "@fastify/static": "11.0.0",
+    "@simplewebauthn/browser": "14.0.0",
+    "@simplewebauthn/server": "14.1.0",
+    "argon2": "0.45.2",
+    "better-sqlite3": "13.2.0",
+    "fastify": "5.12.8"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
   }
 }

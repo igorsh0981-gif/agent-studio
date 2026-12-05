@@ -1,0 +1,91 @@
+'use strict';
+// Мок Anthropic Messages API (stream) для локальных тестов без затрат.
+// MOCK_PORT (4010), MOCK_REWORK=1 — первая приёмка каждого шага SA возвращает на доработку,
+// MOCK_CR_REJECT=1 — ревьюер кода выносит «ОТКЛОНИТЬ», MOCK_DELAY_MS — задержка между кусками.
+const http = require('http');
+
+const PORT = Number(process.env.MOCK_PORT) || 4010;
+const DELAY = Number(process.env.MOCK_DELAY_MS || 5);
+const reviewed = new Map();
+let calls = 0;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function sse(res, type, obj) { res.write(`event: ${type}\ndata: ${JSON.stringify({ type, ...obj })}\n\n`); }
+
+function lastUserText(body) {
+  const m = [...(body.messages || [])].reverse().find((x) => x.role === 'user');
+  if (!m) return '';
+  return typeof m.content === 'string' ? m.content : (m.content || []).map((b) => b.text || '').join('\n');
+}
+function systemText(body) {
+  return Array.isArray(body.system) ? body.system.map((b) => b.text).join('\n') : String(body.system || '');
+}
+
+function makePlan(task) {
+  const allowedMatch = task.match(/ТОЛЬКО агентов: ([a-z, ]+)/);
+  const allowed = allowedMatch ? allowedMatch[1].split(',').map((s) => s.trim()) : null;
+  const want = ['ba', 'sa', 'ui', 'dev', 'qa', 'cr', 'doc'].filter((a) => !allowed || allowed.includes(a));
+  const steps = [];
+  const add = (agent, title, deps) => { if (want.includes(agent)) steps.push({ id: `s${steps.length + 1}`, agent, title, instructions: `Сделай: ${title}`, dependsOn: deps.filter((d) => steps.some((s) => s.id === d)), artifacts: [title], criteria: [`${title} готово`] }); };
+  add('ba', 'Требования', []);
+  add('sa', 'Контракты API', ['s1']);
+  add('ui', 'Прототип экрана', ['s1']);
+  const devId = `s${steps.length + 1}`;
+  add('dev', 'Код', [steps.find((s) => s.agent === 'sa') ? steps.find((s) => s.agent === 'sa').id : 's1']);
+  add('qa', 'Тесты', [devId]);
+  add('cr', 'Ревью кода', [devId]);
+  add('doc', 'Протокол согласования', ['s2']);
+  return { title: 'Мок: ' + (task.match(/<task>\n([^\n]{0,60})/) || [, 'задача'])[1], summary: 'Мок-план для теста', excluded: [{ agent: 'arch', reason: 'Новых сервисов нет' }], steps };
+}
+
+function agentReply(sys, user) {
+  const tokens = [...new Set((user.match(/\[[A-ZА-ЯЁ]+(?:-S?\d+)?\]/g) || []))].join(', ');
+  const task = (user.match(/<task>\n([\s\S]*?)\n<\/task>/) || [, ''])[1];
+  const head = `## Результат\n\nЗадача, как её видит модель: ${task}\n\nЗамаскированные значения из задачи: ${tokens || 'нет'}.\n\n`;
+  if (/UI-дизайнер/.test(sys)) return head + 'Экран блокировки карты.\n\n```html\n<!doctype html><html><body><h1>Прототип</h1><script>document.body.append(" ok")</script></body></html>\n```\n';
+  if (/Системный аналитик/.test(sys)) return head + '```yaml\nopenapi: 3.0.3\ninfo: { title: Cards, version: 1.0.0 }\npaths: {}\n```\n';
+  if (/Ревьюер кода/.test(sys)) return head + 'Замечаний 🔴: ' + (process.env.MOCK_CR_REJECT ? '1' : '0') + '\n\nВердикт: ' + (process.env.MOCK_CR_REJECT ? 'ОТКЛОНИТЬ' : 'СОГЛАСОВАТЬ С ЗАМЕЧАНИЯМИ');
+  if (/JARVIS/.test(sys) && /итоговое резюме/i.test(user)) return '## Итог\n\nВсё готово (мок).';
+  return head + 'Текст артефакта (мок).\n\n- пункт 1\n- пункт 2\n';
+}
+
+const server = http.createServer(async (req, res) => {
+  if (req.method !== 'POST' || !req.url.startsWith('/v1/messages')) { res.writeHead(404); return res.end(); }
+  let raw = '';
+  for await (const c of req) raw += c;
+  const body = JSON.parse(raw);
+  calls++;
+  if (process.env.MOCK_FAIL_EVERY && calls % Number(process.env.MOCK_FAIL_EVERY) === 0) { res.writeHead(529); return res.end('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'); }
+  res.writeHead(200, { 'content-type': 'text/event-stream' });
+  const usage = { input_tokens: 1200, output_tokens: 0, cache_read_input_tokens: 800, cache_creation_input_tokens: 0 };
+  sse(res, 'message_start', { message: { id: 'msg_mock', type: 'message', role: 'assistant', model: body.model, content: [], usage } });
+  const tool = body.tool_choice && body.tool_choice.name;
+  const user = lastUserText(body);
+  if (tool) {
+    let input;
+    if (tool === 'submit_plan') input = makePlan(user);
+    else {
+      const step = (user.match(/Шаг «([^»]+)»/) || [, '?'])[1];
+      const firstSa = process.env.MOCK_REWORK && /Контракты/.test(step) && !reviewed.has(step + user.length % 7);
+      if (firstSa) reviewed.set(step + user.length % 7, true);
+      input = firstSa ? { accepted: false, remarks: ['Нет кода ошибки 409'], summary: 'Не хватает ошибок' } : { accepted: true, remarks: [], summary: `${step} принят` };
+    }
+    sse(res, 'content_block_start', { index: 0, content_block: { type: 'tool_use', id: 'toolu_mock', name: tool, input: {} } });
+    const js = JSON.stringify(input);
+    for (let i = 0; i < js.length; i += 40) { sse(res, 'content_block_delta', { index: 0, delta: { type: 'input_json_delta', partial_json: js.slice(i, i + 40) } }); await sleep(DELAY); }
+    sse(res, 'content_block_stop', { index: 0 });
+    sse(res, 'message_delta', { delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 300 } });
+  } else {
+    const text = agentReply(systemText(body), user);
+    sse(res, 'content_block_start', { index: 0, content_block: { type: 'text', text: '' } });
+    for (let i = 0; i < text.length; i += 24) { sse(res, 'content_block_delta', { index: 0, delta: { type: 'text_delta', text: text.slice(i, i + 24) } }); await sleep(DELAY); }
+    sse(res, 'content_block_stop', { index: 0 });
+    sse(res, 'message_delta', { delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 900 } });
+  }
+  sse(res, 'message_stop', {});
+  res.end();
+});
+
+if (require.main === module) server.listen(PORT, '127.0.0.1', () => console.log(`mock anthropic on http://127.0.0.1:${PORT}`));
+module.exports = { server };

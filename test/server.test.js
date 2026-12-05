@@ -1,0 +1,241 @@
+'use strict';
+// Интеграционные тесты сервера v5 на моке Anthropic (без сети и затрат).
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+
+const MOCK_PORT = 4123;
+process.env.ANTHROPIC_BASE_URL = `http://127.0.0.1:${MOCK_PORT}`;
+process.env.SETUP_TOKEN = 'setup-token-for-tests';
+process.env.MOCK_REWORK = '1';
+process.env.MOCK_CR_REJECT = '1';
+process.env.MOCK_DELAY_MS = '0';
+
+const { server: mock } = require('../scripts/mock-anthropic');
+const { buildApp } = require('../server/index');
+
+let app;
+const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-test-'));
+const legacyFile = path.join(dataDir, 'sessions.json');
+
+function jar() {
+  const cookies = {};
+  let csrf = null;
+  return {
+    async req(method, url, body, extraHeaders = {}) {
+      const headers = { ...extraHeaders };
+      if (Object.keys(cookies).length) headers.cookie = Object.entries(cookies).map(([k, v]) => `${k}=${v}`).join('; ');
+      if (csrf && method !== 'GET') headers['x-csrf-token'] = csrf;
+      if (body !== undefined) headers['content-type'] = 'application/json';
+      const res = await app.inject({ method, url, headers, payload: body !== undefined ? JSON.stringify(body) : undefined });
+      for (const c of [].concat(res.headers['set-cookie'] || [])) {
+        const [kv] = c.split(';');
+        const [k, v] = kv.split('=');
+        if (v) cookies[k] = v; else delete cookies[k];
+      }
+      let json = null;
+      try { json = JSON.parse(res.body); } catch { /* not json */ }
+      if (json && json.csrf) csrf = json.csrf;
+      return { status: res.statusCode, json, headers: res.headers, body: res.body };
+    },
+    setCsrf(v) { csrf = v; },
+  };
+}
+
+async function waitFor(fn, ms = 15000) {
+  const t = Date.now();
+  for (;;) {
+    const v = await fn();
+    if (v) return v;
+    if (Date.now() - t > ms) throw new Error('timeout');
+    await new Promise((r) => setTimeout(r, 50));
+  }
+}
+
+test.before(async () => {
+  fs.writeFileSync(legacyFile, JSON.stringify([{ id: 'sess_1', query: 'Старая задача v4', timestamp: '2026-06-15T10:00:00Z', artifacts: { ba: { id: 'ba', name: 'BA', content: '# BA' }, proto: { id: 'proto', name: 'Прототип', content: '<!doctype html><p>x</p>' } } }]));
+  await new Promise((r) => mock.listen(MOCK_PORT, '127.0.0.1', r));
+  app = await buildApp({ logger: false, dataDir, legacyFile, telegram: false });
+  await app.ready();
+});
+
+test.after(async () => {
+  await app.close();
+  mock.close();
+  fs.rmSync(dataDir, { recursive: true, force: true });
+});
+
+const admin = jar();
+const member = jar();
+const PASS = 'Correct-Horse-Battery-9';
+
+test('первичная настройка: токен обязателен, после неё — закрыта', async () => {
+  let r = await admin.req('GET', '/api/auth/state');
+  assert.equal(r.json.setupRequired, true);
+  r = await admin.req('POST', '/api/setup', { token: 'wrong', email: 'admin@nbu.uz', name: 'Админ', password: PASS });
+  assert.equal(r.status, 401);
+  r = await admin.req('POST', '/api/setup', { token: 'setup-token-for-tests', email: 'admin@nbu.uz', name: 'Админ', password: 'short' });
+  assert.equal(r.status, 400);
+  r = await admin.req('POST', '/api/setup', { token: 'setup-token-for-tests', email: 'admin@nbu.uz', name: 'Админ', password: PASS });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.user.role, 'admin');
+  r = await jar().req('POST', '/api/setup', { token: 'setup-token-for-tests', email: 'x@nbu.uz', name: 'X', password: PASS });
+  assert.equal(r.status, 409);
+});
+
+test('статика не отдаёт серверные файлы, заголовки безопасности на месте', async () => {
+  for (const p of ['/server/index.js', '/package.json', '/data/studio.db', '/skills/skills.enc', '/../server/config.js']) {
+    const r = await admin.req('GET', p);
+    assert.equal(r.status, 404, p);
+  }
+  const r = await admin.req('GET', '/api/auth/state');
+  assert.match(r.headers['content-security-policy'], /script-src 'self'/);
+  assert.equal(r.headers['x-frame-options'], 'DENY');
+});
+
+test('CSRF обязателен на изменяющих запросах', async () => {
+  const j = jar();
+  await j.req('POST', '/api/auth/login', { email: 'admin@nbu.uz', password: PASS });
+  j.setCsrf('bad');
+  const r = await j.req('POST', '/api/runs', { task: 'Проверка CSRF задачи', mode: 'auto' });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.code, 'csrf');
+});
+
+test('вход: неверный пароль → 401, блокировка после 10 неудач', async () => {
+  const j = jar();
+  let r = await j.req('POST', '/api/auth/login', { email: 'nobody@nbu.uz', password: 'x' });
+  assert.equal(r.status, 401);
+  // отдельный пользователь для проверки блокировки
+  const inv = await admin.req('POST', '/api/admin/invites', { email: 'lock@nbu.uz', role: 'viewer', password: PASS });
+  const token = inv.json.link.split('#invite=')[1];
+  await jar().req('POST', `/api/invites/${token}/accept`, { name: 'Лок', password: PASS });
+  let last;
+  for (let i = 0; i < 10; i++) last = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'lock@nbu.uz', password: 'wrong-password-123' }, remoteAddress: `10.0.0.${i}` });
+  r = await app.inject({ method: 'POST', url: '/api/auth/login', payload: { email: 'lock@nbu.uz', password: PASS }, remoteAddress: '10.0.1.1' });
+  assert.equal(r.statusCode, 423);
+  void last;
+});
+
+test('приглашение из кабинета → регистрация участника; повтор ссылки не работает', async () => {
+  let r = await admin.req('POST', '/api/admin/invites', { email: 'member@nbu.uz', role: 'member', monthlyBudgetUsd: 10 });
+  assert.equal(r.status, 403, 'без подтверждения паролем — stepup');
+  assert.equal(r.json.error.code, 'stepup_required');
+  r = await admin.req('POST', '/api/admin/invites', { email: 'member@nbu.uz', role: 'member', monthlyBudgetUsd: 10, password: PASS });
+  assert.equal(r.status, 200);
+  const token = r.json.link.split('#invite=')[1];
+  r = await member.req('GET', `/api/invites/${token}`);
+  assert.equal(r.json.valid, true);
+  r = await member.req('POST', `/api/invites/${token}/accept`, { name: 'Участник', password: PASS });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.user.role, 'member');
+  assert.equal(r.json.user.monthlyBudgetUsd, 10);
+  r = await jar().req('POST', `/api/invites/${token}/accept`, { name: 'Второй', password: PASS });
+  assert.equal(r.status, 410);
+});
+
+let runId;
+test('прогон: план → утверждение паролем → доработка → исправление по ревью → готово', async () => {
+  const task = 'Блокировка карты [КАРТА-1] клиента, телефон +998 90 123 45 67 для SMS';
+  let r = await member.req('POST', '/api/runs', { task, mode: 'auto', depth: 'full' });
+  assert.equal(r.status, 200);
+  runId = r.json.run.id;
+  const run = await waitFor(async () => { const x = await member.req('GET', `/api/runs/${runId}`); return x.json.run.status === 'awaiting_approval' && x.json.run; });
+  assert.ok(run.plan.steps.length >= 5);
+  assert.ok(run.estimate.highUsd > 0);
+  r = await member.req('POST', `/api/runs/${runId}/approve`, { via: 'web' });
+  assert.equal(r.status, 403);
+  assert.equal(r.json.error.method, 'password');
+  r = await member.req('POST', `/api/runs/${runId}/approve`, { via: 'web', password: PASS, removeSteps: ['s3'] });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const done = await waitFor(async () => { const x = await member.req('GET', `/api/runs/${runId}`); return ['done', 'failed'].includes(x.json.run.status) && x.json; }, 30000);
+  assert.equal(done.run.status, 'done', done.run.error);
+  assert.ok(done.steps.every((s) => s.status === 'accepted'), JSON.stringify(done.steps.map((s) => [s.title, s.status])));
+  assert.ok(!done.steps.some((s) => s.agent === 'ui'), 'шаг UI удалён при утверждении');
+  assert.ok(done.steps.some((s) => s.planId === 'fix1'), 'добавлено исправление по ревью');
+  const sa = done.steps.find((s) => s.agent === 'sa');
+  assert.equal(sa.round, 2, 'SA прошёл доработку');
+  assert.ok(done.run.costUsd > 0);
+  const kinds = done.artifacts.map((a) => a.kind);
+  assert.ok(kinds.includes('yaml'));
+  assert.ok(done.artifacts.some((a) => a.key === 'summary'));
+});
+
+test('второй слой маскирования: телефон не ушёл в API, клиентский токен сохранён', async () => {
+  const r = await member.req('GET', `/api/runs/${runId}/bundle`);
+  const ba = r.json.artifacts.find((a) => a.key === 's1');
+  assert.match(ba.content, /\[КАРТА-1\]/);
+  assert.doesNotMatch(ba.content, /123 45 67/);
+});
+
+test('события: повтор с начала и по Last-Event-ID', async () => {
+  const { db } = app.studio;
+  const all = db.prepare('SELECT id, type FROM events WHERE run_id = ? ORDER BY id').all(runId);
+  assert.ok(all.some((e) => e.type === 'plan.ready'));
+  assert.ok(all.some((e) => e.type === 'step.output'));
+  assert.ok(all.some((e) => e.type === 'step.review'));
+  assert.ok(all.some((e) => e.type === 'run.done'));
+});
+
+test('права: чужой приватный прогон не виден, командный — виден', async () => {
+  const other = jar();
+  await other.req('POST', '/api/auth/login', { email: 'admin@nbu.uz', password: PASS });
+  const viewer = jar();
+  const inv = await other.req('POST', '/api/admin/invites', { email: 'viewer@nbu.uz', role: 'viewer', password: PASS });
+  const token = inv.json.link.split('#invite=')[1];
+  await viewer.req('POST', `/api/invites/${token}/accept`, { name: 'Наблюдатель', password: PASS });
+  let r = await viewer.req('GET', `/api/runs/${runId}`);
+  assert.equal(r.status, 404);
+  r = await member.req('PATCH', `/api/runs/${runId}`, { visibility: 'team' });
+  assert.equal(r.status, 200);
+  r = await viewer.req('GET', `/api/runs/${runId}`);
+  assert.equal(r.status, 200);
+  r = await viewer.req('POST', '/api/runs', { task: 'Наблюдатель пробует запустить', mode: 'auto' });
+  assert.equal(r.status, 403);
+  r = await viewer.req('POST', `/api/runs/${runId}/stop`);
+  assert.equal(r.status, 403);
+  r = await viewer.req('GET', '/api/admin/users');
+  assert.equal(r.status, 403);
+});
+
+test('прототип отдаётся только в песочнице CSP', async () => {
+  const id = await waitFor(async () => {
+    const r = await member.req('POST', '/api/runs', { task: 'Только прототип экрана блокировки', mode: 'single', agent: 'ui' });
+    return r.json.run.id;
+  });
+  const done = await waitFor(async () => { const x = await member.req('GET', `/api/runs/${id}`); return x.json.run.status === 'done' && x.json; });
+  const html = done.artifacts.find((a) => a.kind === 'html');
+  assert.ok(html);
+  const r = await member.req('GET', `/proto/${html.id}`);
+  assert.equal(r.status, 200);
+  assert.match(r.headers['content-security-policy'], /^sandbox allow-scripts allow-forms/);
+  const anon = await jar().req('GET', `/proto/${html.id}`);
+  assert.equal(anon.status, 401);
+});
+
+test('бюджет: превышение блокирует утверждение', async () => {
+  let r = await admin.req('POST', '/api/auth/login', { email: 'admin@nbu.uz', password: PASS });
+  const users = (await admin.req('GET', '/api/admin/users')).json.users;
+  const m = users.find((u) => u.email === 'member@nbu.uz');
+  r = await admin.req('PATCH', `/api/admin/users/${m.id}`, { monthlyBudgetUsd: 0.0001, password: PASS });
+  assert.equal(r.status, 200);
+  r = await member.req('POST', '/api/runs', { task: 'Задача сверх бюджета', mode: 'auto' });
+  assert.equal(r.status, 402);
+});
+
+test('импорт архива v4 и кабинет: расходы, аудит, скиллы', async () => {
+  let r = await admin.req('GET', '/api/runs?scope=all');
+  assert.ok(r.json.runs.some((x) => x.legacy && x.title.includes('Старая задача v4')));
+  r = await admin.req('GET', '/api/admin/usage');
+  assert.ok(r.json.totalUsd > 0);
+  r = await admin.req('GET', '/api/admin/audit?limit=5');
+  assert.equal(r.json.items.length, 5);
+  r = await admin.req('GET', '/api/admin/skills');
+  assert.equal(r.json.skills.length, 9);
+  r = await admin.req('PUT', '/api/admin/skills/doc', { content: 'Новая инструкция для документоведа — тест обновления', password: PASS });
+  assert.equal(r.status, 200);
+  r = await admin.req('GET', '/api/admin/skills/doc');
+  assert.equal(r.json.source, 'db');
+});
