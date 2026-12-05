@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="light dark">
+  <meta name="referrer" content="no-referrer">
+  <title>Agent Studio</title>
+  <link rel="stylesheet" href="/tg/tg.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/shared/mask.js" defer></script>
+  <script src="/tg/tg.js" defer></script>
+</head>
+<body>
+  <div id="app">
+    <main id="view" class="view">
+      <div class="screen screen--center">
+        <div class="spinner" aria-hidden="true"></div>
+        <p class="hint">Загрузка…</p>
+      </div>
+    </main>
+    <div id="footer" class="footer" hidden></div>
+  </div>
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <noscript><p class="noscript">Для работы мини-приложения нужен JavaScript.</p></noscript>
+</body>
+</html>

@@ -185,6 +185,13 @@ const MIGRATIONS = [
     value TEXT NOT NULL
   );
   `,
+  // 2 — при отвязке Telegram закрываем сессии, открытые через Mini App
+  `
+  CREATE TRIGGER telegram_unlink_sessions AFTER DELETE ON telegram_links
+  BEGIN
+    DELETE FROM sessions WHERE user_id = OLD.user_id AND via = 'telegram';
+  END;
+  `,
 ];
 
 function open(dataDir) {

@@ -69,8 +69,14 @@ function createAuth({ db, log, audit }) {
       ip: meta.ip || null, ua: meta.ua ? String(meta.ua).slice(0, 300) : null,
     });
     db.prepare('UPDATE users SET last_login_at = ?, failed_logins = 0, locked_until = NULL WHERE id = ?').run(now(), userId);
+    // Telegram Web открывает Mini App в iframe (сторонний контекст): там нужна SameSite=None + Partitioned.
+    // CSRF всё равно закрыт заголовком X-CSRF-Token.
+    const tg = meta.via === 'telegram';
     reply.setCookie(COOKIE, token, {
-      httpOnly: true, sameSite: 'strict', secure: config.isProd, path: '/',
+      httpOnly: true, path: '/',
+      sameSite: tg ? 'none' : 'strict',
+      secure: tg ? true : config.isProd,
+      ...(tg ? { partitioned: true } : {}),
       maxAge: Math.floor(config.session.absoluteMs / 1000),
     });
     return { csrf };
