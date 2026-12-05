@@ -57,7 +57,7 @@ export function openArtifactViewer(runId, meta) {
           ${meta.agent ? html`<span class="art-by" style="color:${a.color}">${a.name}</span>` : ''}
           <span class="sp"></span>
           ${hasState(runId) && meta.kind !== 'html' ? html`<label class="tgl"><input type="checkbox" data-m="masked" ${store.showMasked ? 'checked' : ''}><span>Показать замаскированное</span></label>` : ''}
-          ${meta.kind === 'html' ? html`<a class="art-dl-btn" href="/proto/${encodeURIComponent(meta.id)}" target="_blank" rel="noopener noreferrer">⛶ Открыть в новой вкладке</a>` : ''}
+          ${meta.kind === 'html' ? html`<a class="art-dl-btn" href="/proto/${encodeURIComponent(meta.id)}/view" target="_blank" rel="noopener noreferrer">⛶ Открыть в новой вкладке</a>` : ''}
           <button type="button" class="art-dl-btn" data-m="dl">⬇ .${KIND_EXT[meta.kind] || 'txt'}</button>
         </div>
         <div class="art-view" aria-live="polite"><div class="arch-empty">Загрузка…</div></div>`);

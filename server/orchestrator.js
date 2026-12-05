@@ -659,8 +659,7 @@ function createOrchestrator({ db, events, skills, log }) {
     const rawTask = String(body.task || '').trim();
     if (rawTask.length < 5) throw new HttpError(400, 'validation', 'Опишите задачу подробнее');
     if (rawTask.length > config.limits.maxTaskChars) throw new HttpError(400, 'validation', `Задача длиннее ${config.limits.maxTaskChars} символов`);
-    // Клиент маскирует до отправки; всё, что он пропустил, маскируем здесь, до записи в БД
-    const task = llm.serverMask(rawTask).text;
+
     let agents = null;
     if (mode === 'manual') {
       agents = (Array.isArray(body.agents) ? body.agents : []).filter((a) => byId[a] && a !== 'jarvis');
@@ -672,6 +671,8 @@ function createOrchestrator({ db, events, skills, log }) {
     }
     requireRunSlot(user.id);
     requirePlanningBudget(user.id);
+    // Клиент маскирует до отправки; всё, что он пропустил, маскируем здесь, до записи в БД
+    const task = llm.serverMask(rawTask).text;
     const id = uuid();
     const title = task.split('\n')[0].slice(0, 80);
     db.prepare(`INSERT INTO runs(id, user_id, title, task, mode, depth, agents, visibility, status, created_at, updated_at)

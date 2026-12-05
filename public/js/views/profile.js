@@ -89,6 +89,7 @@ function render() {
           <label class="fld"><span class="fld-l">Повторите новый</span><input class="inp" type="password" name="next2" autocomplete="new-password" required></label>
         </div>
         <p class="fld-h">Не короче 12 символов.</p>
+        <label class="tgl"><input type="checkbox" name="revoke"><span>Отозвать все устройства входа (Face ID / отпечаток) и привязку Telegram</span></label>
         <p class="form-err" role="alert" aria-live="assertive"></p>
         <div class="m-actions"><button type="submit" class="btn primary">Сменить пароль</button></div>
       </form>
@@ -209,9 +210,11 @@ async function onSubmit(e) {
     const btn = f.querySelector('button[type="submit"]');
     btn.disabled = true;
     try {
-      await post('/api/me/password', { current: f.current.value, next: f.next.value }, { auth: false });
+      const revokeFactors = !!(f.revoke && f.revoke.checked);
+      await post('/api/me/password', { current: f.current.value, next: f.next.value, revokeFactors }, { auth: false });
       f.reset();
-      toast('Пароль изменён.', 'ok');
+      toast(revokeFactors ? 'Пароль изменён, устройства входа и Telegram отозваны.' : 'Пароль изменён.', 'ok');
+      if (revokeFactors) load();
       Sound.play('approve');
     } catch (e2) {
       err.textContent = e2.status === 401 || e2.status === 403 ? (e2.message || 'Текущий пароль неверен.') : e2.message;

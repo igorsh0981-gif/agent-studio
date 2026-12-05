@@ -11,7 +11,7 @@ const COMMON_PASSWORDS = new Set(['123456789012', 'qwertyuiopas', 'password1234'
 const COOKIE = 'sid';
 const EMAIL_RE = /^[^\s@]{1,64}@[^\s@]{1,255}\.[^\s@]{2,}$/;
 
-function createAuth({ db, log, audit, onRevoke = () => {} }) {
+function createAuth({ db, log, audit, onRevoke = () => {}, onSecurityEvent = () => {} }) {
   const q = {
     userById: db.prepare('SELECT * FROM users WHERE id = ?'),
     userByEmail: db.prepare('SELECT * FROM users WHERE lower(email) = lower(?)'),
@@ -96,7 +96,10 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
     });
     // Только что введённый пароль или passkey — свежая аутентификация: 5 минут без повторного подтверждения
     // (например, включить Face ID сразу после входа). Сессия Telegram такого окна не получает.
-    if (meta.fresh && meta.via !== 'telegram') {
+    // Окно открывается только если вход был тем же фактором, которого потребовал бы step-up:
+    // у пользователя с passkey — только вход по passkey; вход паролем окна ему не даёт.
+    const hasKeys = q.credsByUser.all(userId).length > 0;
+    if (meta.fresh && meta.via !== 'telegram' && (!hasKeys || meta.method === 'passkey')) {
       db.prepare('UPDATE sessions SET stepup_until = ? WHERE id_hash = ?').run(new Date(t + config.session.stepupMs).toISOString(), sha256(token));
     }
     db.prepare('UPDATE users SET last_login_at = ?, failed_logins = 0, locked_until = NULL WHERE id = ?').run(now(), userId);
@@ -160,12 +163,14 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
     if (creds.length) return { ok: false, message: 'Подтвердите действие биометрией' };
     const pw = request.body && request.body.password;
     if (!pw) return { ok: false, message: 'Подтвердите действие паролем', needPassword: true };
-    if (!reserveAttempt(request.user.email, request.clientIp)) {
+    if (!reserveSessionAttempt(request.sessionHash)) {
       audit(request.user.id, 'auth.stepup_locked', null, {}, request.clientIp);
-      return { ok: false, message: LOCKED_MSG, needPassword: true };
+      q.deleteSession.run(request.sessionHash);
+      onRevoke();
+      return { ok: false, message: 'Слишком много неверных паролей — войдите заново', needPassword: true, loggedOut: true };
     }
     if (await verifyPassword(request.user.password_hash, pw)) {
-      clearAttempts(request.user.email, request.clientIp);
+      clearSessionAttempts(request.sessionHash);
       if (request.session.via !== 'telegram') {
         db.prepare('UPDATE sessions SET stepup_until = ? WHERE id_hash = ?').run(new Date(Date.now() + config.session.stepupMs).toISOString(), request.sessionHash);
       }
@@ -178,6 +183,7 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
   function stepup() {
     return async (request, reply) => {
       const r = await checkStepup(request);
+      if (!r.ok && r.loggedOut) return sendError(reply, 401, 'unauthorized', r.message);
       if (!r.ok) return reply.code(403).send({ error: { code: 'stepup_required', message: r.message, method: r.needPassword ? 'password' : 'passkey' } });
     };
   }
@@ -210,13 +216,25 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
     return !locked;
   };
   /** Зарезервировать попытку; false — вход паролем временно заблокирован. */
+  const lockedNow = (key, t) => {
+    const row = qAttempt.get.get(key);
+    return !!(row && row.locked_until && Date.parse(row.locked_until) > t);
+  };
   const reserveAttempt = db.transaction((email, ip) => {
     const k = attemptKeys(email, ip);
     const t = Date.now();
+    // сначала блокировки: заблокированная пара не накручивает счётчик e-mail (иначе один адрес
+    // за минуты блокирует вход владельцу со всех адресов)
+    if (lockedNow(k.pair, t) || lockedNow(k.email, t)) return false;
     const a = bumpOne(k.pair, LIMITS.pair, t);
     const b = bumpOne(k.email, LIMITS.email, t);
     return a && b;
   });
+  // Пароль внутри уже открытой сессии (step-up, смена пароля) считается по сессии, а не по e-mail:
+  // посторонний не может заблокировать эти действия, а 5 ошибок подряд закрывают сессию.
+  const SESSION_PW = { max: 5, windowMs: 15 * 60_000, lockMs: 15 * 60_000 };
+  const reserveSessionAttempt = db.transaction((sessionHash) => bumpOne('s:' + sessionHash, SESSION_PW, Date.now()));
+  const clearSessionAttempts = (sessionHash) => qAttempt.del.run('s:' + sessionHash);
   function clearAttempts(email, ip) {
     const k = attemptKeys(email, ip);
     qAttempt.del.run(k.pair);
@@ -386,6 +404,7 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
         VALUES (?,?,?,?,?,?,?,?,?)`).run(c.id, request.user.id, Buffer.from(c.publicKey), c.counter,
         JSON.stringify(c.transports || []), r.registrationInfo.credentialDeviceType, r.registrationInfo.credentialBackedUp ? 1 : 0, name, now());
       audit(request.user.id, 'passkey.added', name, {}, request.clientIp);
+      onSecurityEvent({ userId: request.user.id, kind: 'passkey_added', name });
       return { ok: true, passkey: { id: c.id, name, createdAt: now() } };
     });
 
@@ -411,7 +430,7 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
         return sendError(reply, 401, 'unauthorized', 'Не удалось подтвердить вход');
       }
       audit(user.id, 'auth.login', 'passkey', {}, request.clientIp);
-      const { csrf } = issueSession(reply, user.id, meta(request));
+      const { csrf } = issueSession(reply, user.id, { ...meta(request), method: 'passkey' });
       return { user: publicUser(q.userById.get(user.id)), csrf };
     });
 
@@ -505,9 +524,13 @@ function createAuth({ db, log, audit, onRevoke = () => {} }) {
 
     app.post('/api/me/password', { preHandler: requireUser, config: { rateLimit: { max: 5, timeWindow: '1 minute' } } }, async (request, reply) => {
       const { current, next, revokeFactors } = request.body || {};
-      if (!reserveAttempt(request.user.email, request.clientIp)) return sendError(reply, 423, 'locked', LOCKED_MSG);
+      if (!reserveSessionAttempt(request.sessionHash)) {
+        q.deleteSession.run(request.sessionHash);
+        onRevoke();
+        return sendError(reply, 401, 'unauthorized', 'Слишком много неверных паролей — войдите заново');
+      }
       if (!await verifyPassword(request.user.password_hash, current)) return sendError(reply, 400, 'validation', 'Текущий пароль неверен');
-      clearAttempts(request.user.email, request.clientIp);
+      clearSessionAttempts(request.sessionHash);
       const problem = passwordProblem(next, request.user.email);
       if (problem) return sendError(reply, 400, 'validation', problem);
       db.prepare('UPDATE users SET password_hash = ? WHERE id = ?').run(await hashPassword(next), request.user.id);

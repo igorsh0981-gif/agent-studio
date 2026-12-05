@@ -59,7 +59,7 @@ async function buildApp(opts = {}) {
 
   const events = createEvents(db, { perUser: config.limits.maxSsePerUser, total: config.limits.maxSseTotal });
   const skills = createSkills(db, log);
-  const auth = createAuth({ db, log, audit, onRevoke: () => events.recheckAll() });
+  const auth = createAuth({ db, log, audit, onRevoke: () => events.recheckAll(), onSecurityEvent: (e) => events.bus.emit('security:event', e) });
   const orch = createOrchestrator({ db, events, skills, log });
   const telegram = opts.telegram === false ? null : loadTelegram(log);
   const importLegacy = createLegacyImporter({ db, log, file: opts.legacyFile !== undefined ? opts.legacyFile : config.legacySessionsFile });
@@ -82,7 +82,11 @@ async function buildApp(opts = {}) {
     max: 600,
     timeWindow: '1 minute',
     keyGenerator: rateKey,
-    allowList: (req) => !(req.url.startsWith('/api/') || req.url.startsWith('/tg/webhook') || req.url.startsWith('/proto/')),
+    // решаем по шаблону найденного маршрута, а не по сырому URL: «/%61pi/…» маршрутизатор декодирует в «/api/…»
+    allowList: (req) => {
+      const u = req.routeOptions && req.routeOptions.url;
+      return typeof u === 'string' && !/^\/(?:api|tg\/webhook|proto)(?:\/|$)/.test(u);
+    },
     errorResponseBuilder: (req, ctx) => ({ statusCode: 429, error: { code: 'rate_limited', message: `Слишком много запросов. Повторите через ${Math.ceil(ctx.ttl / 1000)} с` } }),
   });
   await app.register(require('@fastify/helmet'), {

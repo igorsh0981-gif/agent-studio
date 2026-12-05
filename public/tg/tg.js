@@ -163,13 +163,16 @@
     try {
       const raw = localStorage.getItem(`mask:${key}`);
       const st = raw ? JSON.parse(raw) : null;
-      if (st && st.ts && Date.now() - st.ts > MASK_TTL_MS) { localStorage.removeItem(`mask:${key}`); return null; }
-      return st;
+      // без даты или владельца (прежняя версия), просроченная или чужая — не применяем и удаляем
+      const me = S.user && S.user.id;
+      if (st && (!st.ts || !st.owner || Date.now() - st.ts > MASK_TTL_MS)) { localStorage.removeItem(`mask:${key}`); return null; }
+      return st && st.owner === me ? st : null;
     } catch (_) { return null; }
   }
   function saveMask(key, state) {
     try {
       if (state && typeof state === 'object' && !state.ts) state.ts = Date.now();
+      if (state && typeof state === 'object' && !state.owner && S.user) state.owner = S.user.id;
       localStorage.setItem(`mask:${key}`, JSON.stringify(state));
     } catch (_) { /* хранилище недоступно */ }
   }

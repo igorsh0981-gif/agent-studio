@@ -51,6 +51,7 @@ async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }
     db.prepare(`UPDATE users SET ${keys.map((k) => `${k} = @${k}`).join(', ')} WHERE id = @id`).run({ ...upd, id: u.id });
     if (upd.status === 'disabled' || upd.role) {
       db.prepare('DELETE FROM sessions WHERE user_id = ?').run(u.id);
+      db.prepare('DELETE FROM tg_approvals WHERE user_id = ? AND used_at IS NULL').run(u.id); // кнопки «Утвердить» в Telegram
       // приглашения, выданные бывшим администратором, больше не действуют
       if (u.role === 'admin' && (upd.status === 'disabled' || (upd.role && upd.role !== 'admin'))) {
         const n = db.prepare('UPDATE invites SET revoked_at = ? WHERE created_by = ? AND used_at IS NULL AND revoked_at IS NULL').run(now(), u.id).changes;

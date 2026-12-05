@@ -95,6 +95,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
       return reply.code(202).send({ pending: 'telegram_confirm', message: 'Подтвердите утверждение кнопкой в чате с ботом', run: orch.publicRun(run) });
     } else {
       const s = await auth.checkStepup(request);
+      if (!s.ok && s.loggedOut) return sendError(reply, 401, 'unauthorized', s.message);
       if (!s.ok) return reply.code(403).send({ error: { code: 'stepup_required', message: s.message, method: s.needPassword ? 'password' : 'passkey' } });
     }
     try {
@@ -171,9 +172,26 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
   });
 
   // HTML-прототип в изолированном origin: CSP sandbox запрещает доступ к cookie и API студии
+  // Прототип открывается только внутри iframe студии: на странице верхнего уровня скрипт от модели
+  // мог бы уйти навигацией на внешний адрес (CSP навигацию не ограничивает). Поэтому прямой заход
+  // (Sec-Fetch-Dest: document) получает обёртку с тем же iframe-песочницей, где наружу не пускает frame-src.
+  app.get('/proto/:id/view', { preHandler: requireUser }, async (request, reply) => {
+    const a = artifactForUser(request.user, request.params.id);
+    if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
+    const src = `/proto/${encodeURIComponent(a.id)}`;
+    const title = String(a.name || 'Прототип').replace(/[<>&"]/g, (c) => ({ '<': '&lt;', '>': '&gt;', '&': '&amp;', '"': '&quot;' }[c]));
+    reply.header('Cache-Control', 'no-store');
+    return reply.type('text/html; charset=utf-8').send(`<!doctype html><html lang="ru"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1"><title>${title}</title>
+<style>html,body{margin:0;height:100%;background:#0d1117}iframe{border:0;width:100%;height:100%;display:block;background:#fff}</style>
+</head><body><iframe src="${src}" sandbox="allow-scripts allow-forms" title="${title}"></iframe></body></html>`);
+  });
+
   app.get('/proto/:id', { preHandler: requireUser }, async (request, reply) => {
     const a = artifactForUser(request.user, request.params.id);
     if (!a || a.kind !== 'html') return reply.code(404).type('text/plain; charset=utf-8').send('Прототип не найден');
+    const dest = request.headers['sec-fetch-dest'];
+    if (dest === 'document') return reply.redirect(`/proto/${encodeURIComponent(a.id)}/view`, 302);
     // form-action 'none' и base-uri 'none': прототип (код от модели) не может отправить данные формой
     reply.header('Content-Security-Policy', "sandbox allow-scripts allow-forms; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; font-src data:; img-src data: blob:; media-src data: blob:; form-action 'none'; base-uri 'none'; frame-ancestors 'self'");
     reply.header('X-Frame-Options', 'SAMEORIGIN');

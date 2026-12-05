@@ -18,7 +18,7 @@ const LINK_CODE_TTL_MS = 10 * 60 * 1000;
 const LINK_ATTEMPTS_MAX = 10; // неудачных попыток привязки с одного Telegram-аккаунта
 const LINK_ATTEMPTS_WINDOW_MS = 15 * 60 * 1000;
 const TG_DOCUMENT_MAX_BYTES = 45 * 1024 * 1024; // лимит Bot API — 50 МБ, оставляем запас
-const APPROVAL_TTL_MS = 12 * 3600 * 1000; // кнопка «Утвердить» в чате действует 12 часов
+const APPROVAL_TTL_MS = 3600 * 1000; // кнопка «Утвердить» в уведомлении действует 1 час
 const APPROVE_CONFIRM_TTL_MS = 10 * 60 * 1000; // подтверждение, запрошенное из Mini App, — 10 минут
 
 const ARTIFACT_MIME = {
@@ -389,7 +389,13 @@ async function handleCallback(ctx, cq) {
   };
   if (m[1] === 'rj') { clearKeyboard('Отложено. Утвердить можно в студии.'); return answerCb(ctx, cq, 'Хорошо, план ждёт утверждения'); }
   const run = db.prepare('SELECT * FROM runs WHERE id = ?').get(row.run_id);
-  if (!run || run.status !== 'awaiting_approval' || planHash(run.plan) !== row.plan_hash) {
+  // права — на момент нажатия: роль могла смениться после отправки кнопки
+  const user = db.prepare("SELECT id, role, status FROM users WHERE id = ? AND status = 'active'").get(row.user_id);
+  if (!user || user.role === 'viewer' || !run || (run.user_id !== user.id && user.role !== 'admin')) {
+    clearKeyboard('Утверждение недоступно: у вас больше нет прав на этот прогон.');
+    return answerCb(ctx, cq, 'Нет прав на утверждение этого плана');
+  }
+  if (run.status !== 'awaiting_approval' || planHash(run.plan) !== row.plan_hash) {
     clearKeyboard('План уже изменился или утверждён.');
     return answerCb(ctx, cq, 'План изменился или уже утверждён — откройте его в студии');
   }
@@ -484,6 +490,19 @@ function subscribe(ctx) {
         .catch((err) => logWarn(ctx, err, `telegram: уведомление ${kind} не отправлено`));
     });
   }
+  // Новый способ входа — владелец узнаёт сразу (если это не он, видно, что делать)
+  bus.on('security:event', (e) => {
+    Promise.resolve().then(async () => {
+      const token = ctx.config && ctx.config.botToken;
+      if (!token || !e || e.kind !== 'passkey_added') return;
+      const link = ctx.db.prepare('SELECT chat_id FROM telegram_links WHERE user_id = ?').get(e.userId);
+      if (!link) return;
+      await tgCall(token, 'sendMessage', {
+        chat_id: link.chat_id,
+        text: `В Agent Studio добавлен новый вход по Face ID / отпечатку: «${plain(e.name, 60)}».\nЕсли это были не вы — смените пароль в профиле с отметкой «отозвать все устройства».`,
+      });
+    }).catch((err) => logWarn(ctx, err, 'telegram: уведомление о новом устройстве не отправлено'));
+  });
 }
 
 // ───────────────────────── init / маршруты ─────────────────────────

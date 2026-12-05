@@ -85,8 +85,9 @@ function stamp(state) {
   return state;
 }
 const expired = (st) => !!(st && st.ts && Date.now() - st.ts > TTL_MS);
+// Таблица без владельца (записанная прежней версией) считается чужой и при старте удаляется
 function mine(st) {
-  return st && !expired(st) && (!st.owner || st.owner === me()) ? st : null;
+  return st && !expired(st) && st.owner && st.owner === me() ? st : null;
 }
 function readStored(runId) {
   try {
@@ -109,7 +110,7 @@ export function purgeMaskTables({ all = false } = {}) {
       if (all) { localStorage.removeItem(k); continue; }
       let st = null;
       try { st = deserialize(localStorage.getItem(k)); } catch { st = null; }
-      if (!st || expired(st)) localStorage.removeItem(k);
+      if (!st || expired(st) || !st.ts || !st.owner) localStorage.removeItem(k);
     }
   } catch { /* хранилище недоступно */ }
   if (all) cache.clear();
