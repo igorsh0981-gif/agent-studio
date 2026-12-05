@@ -5,6 +5,7 @@ const crypto = require('crypto');
 const config = require('./config');
 const { AGENTS } = require('./agents');
 const { now } = require('./util');
+const { getSetting, setSetting } = require('./db');
 
 const BUNDLE = path.join(__dirname, '..', 'skills', 'skills.enc');
 
@@ -94,7 +95,8 @@ function recipient(dataDir, log) {
 // Подпись бандла (Ed25519): без неё любой, у кого есть открытый ключ сервера, смог бы
 // подложить свои инструкции агентам. Проверочные ключи упаковщиков закреплены в коде
 // (server/skill-signers.js) — их смена видна в обычном ревью кода, в отличие от бинарного бандла.
-const signedPart = (b) => Buffer.from(JSON.stringify([b.v, b.kid, b.epk, b.iv, b.tag, b.ct]));
+// ts — время упаковки: сервер не принимает бандл старше уже принятого (защита от отката)
+const signedPart = (b) => Buffer.from(JSON.stringify([b.v, b.kid, b.epk, b.iv, b.tag, b.ct, b.ts]));
 
 function sealBundle(obj, recipientPublicKeyB64, signerPrivateKey) {
   const rpubDer = Buffer.from(String(recipientPublicKeyB64).trim(), 'base64');
@@ -109,7 +111,7 @@ function sealBundle(obj, recipientPublicKeyB64, signerPrivateKey) {
   const c = crypto.createCipheriv('aes-256-gcm', key, iv);
   c.setAAD(Buffer.from(`v1:${kid}`));
   const ct = Buffer.concat([c.update(JSON.stringify(obj), 'utf8'), c.final()]);
-  const b = { v: 1, kid, epk: epkDer.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), ct: ct.toString('base64') };
+  const b = { v: 1, kid, epk: epkDer.toString('base64'), iv: iv.toString('base64'), tag: c.getAuthTag().toString('base64'), ct: ct.toString('base64'), ts: Date.now() };
   const signerDer = crypto.createPublicKey(signerPrivateKey).export({ type: 'spki', format: 'der' });
   return { ...b, signer: signerDer.toString('base64'), sig: crypto.sign(null, signedPart(b), signerPrivateKey).toString('base64') };
 }
@@ -117,6 +119,7 @@ function sealBundle(obj, recipientPublicKeyB64, signerPrivateKey) {
 function openSealed(sealed, rec, signers = require('./skill-signers').SIGNERS) {
   if (!sealed || sealed.v !== 1 || sealed.kid !== rec.kid) throw new Error('бандл запечатан для другого ключа');
   if (!sealed.signer || !signers.includes(sealed.signer)) throw new Error('бандл подписан незакреплённым ключом');
+  if (!Number.isSafeInteger(sealed.ts) || sealed.ts <= 0) throw new Error('у бандла нет времени упаковки');
   if (!crypto.verify(null, signedPart(sealed), spki(Buffer.from(sealed.signer, 'base64')), Buffer.from(String(sealed.sig || ''), 'base64'))) {
     throw new Error('подпись бандла неверна');
   }
@@ -126,7 +129,7 @@ function openSealed(sealed, rec, signers = require('./skill-signers').SIGNERS) {
   const d = crypto.createDecipheriv('aes-256-gcm', key, Buffer.from(sealed.iv, 'base64'), { authTagLength: 16 });
   d.setAAD(Buffer.from(`v1:${sealed.kid}`));
   d.setAuthTag(Buffer.from(sealed.tag, 'base64'));
-  return JSON.parse(Buffer.concat([d.update(Buffer.from(sealed.ct, 'base64')), d.final()]).toString('utf8'));
+  return { skills: JSON.parse(Buffer.concat([d.update(Buffer.from(sealed.ct, 'base64')), d.final()]).toString('utf8')), ts: sealed.ts };
 }
 
 function loadSealed(rec, log, dir = SEALED_DIR, signers) {
@@ -154,12 +157,22 @@ function createSkills(db, log, opts = {}) {
   let bundle = null;
   let bundleSource = 'none';
   let bundleHash = null;
+  const agentSource = {};
   function loadBundle() {
     if (bundle) return bundle;
-    const sealed = loadSealed(rec, log, opts.sealedDir, opts.signers);
+    let sealed = loadSealed(rec, log, opts.sealedDir, opts.signers);
+    if (sealed) {
+      const seen = getSetting(db, 'skills_sealed_ts', 0);
+      if (sealed.ts < seen) {
+        log && log.warn({ ts: sealed.ts, accepted: seen }, 'sealed skills bundle is older than the accepted one — ignored');
+        sealed = null;
+      } else if (Object.keys(sealed.skills).length) setSetting(db, 'skills_sealed_ts', sealed.ts);
+    }
     const sym = loadSymmetric(log) || {};
-    if (sealed && Object.keys(sealed).length) {
-      bundle = { ...sym, ...sealed }; // агент, которого нет в запечатанном бандле, берётся из прежнего
+    for (const k of Object.keys(sym)) agentSource[k] = 'symmetric';
+    if (sealed && Object.keys(sealed.skills).length) {
+      for (const k of Object.keys(sealed.skills)) agentSource[k] = 'sealed';
+      bundle = { ...sym, ...sealed.skills }; // агент, которого нет в запечатанном бандле, берётся из прежнего
       bundleSource = 'sealed';
     } else {
       bundle = sym;
@@ -169,8 +182,10 @@ function createSkills(db, log, opts = {}) {
     const info = { source: bundleSource, agents: Object.keys(bundle).length, sha256: bundleHash };
     if (rec) { info.kid = rec.kid; info.publicKey = rec.publicKey; }
     // открытый ключ сервера нужен для упаковки; если бандла для него нет — пишем заметнее
-    if (bundleSource === 'sealed') log && log.info(info, 'skills bundle');
-    else log && log.warn(info, 'skills bundle: no sealed bundle for this server key');
+    // ключ и хеш — и в тексте сообщения: часть просмотрщиков логов показывает только его
+    const tail = `source=${bundleSource} agents=${info.agents} sha256=${bundleHash}${rec ? ` kid=${rec.kid} publicKey=${rec.publicKey}` : ''}`;
+    if (bundleSource === 'sealed') log && log.info(info, `skills bundle ${tail}`);
+    else log && log.warn(info, `skills bundle: no sealed bundle for this server key ${tail}`);
     return bundle;
   }
   function get(agentId) {
@@ -180,7 +195,7 @@ function createSkills(db, log, opts = {}) {
     if (row) res = { content: row.content, source: 'db', version: row.version, updatedAt: row.updated_at };
     else {
       const b = loadBundle()[agentId];
-      res = b ? { content: stripFrontmatter(b), source: 'bundle', version: 0, updatedAt: null }
+      res = b ? { content: stripFrontmatter(b), source: 'bundle', bundle: agentSource[agentId], version: 0, updatedAt: null }
         : { content: BUILTIN[agentId] || '', source: 'builtin', version: 0, updatedAt: null };
     }
     cache.set(agentId, res);
@@ -189,7 +204,7 @@ function createSkills(db, log, opts = {}) {
   function list() {
     return AGENTS.map((a) => {
       const s = get(a.id);
-      return { agent: a.id, name: a.skill, source: s.source, version: s.version, bytes: Buffer.byteLength(s.content), updatedAt: s.updatedAt };
+      return { agent: a.id, name: a.skill, source: s.source, bundle: s.bundle || null, version: s.version, bytes: Buffer.byteLength(s.content), updatedAt: s.updatedAt };
     });
   }
   function put(agentId, content, userId) {

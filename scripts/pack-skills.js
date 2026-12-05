@@ -62,6 +62,7 @@ if (missing.length) {
 }
 
 const skillsDir = path.join(__dirname, '..', 'skills');
+if (recipients.length && outArg) { console.error('С --recipient путь вывода задаётся через --out-dir <папка>'); process.exit(1); }
 const signKey = signKeyFile ? crypto.createPrivateKey(fs.readFileSync(signKeyFile)) : null;
 for (const r of recipients) {
   const sealed = sealBundle(out, r, signKey);

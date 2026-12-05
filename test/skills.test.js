@@ -90,7 +90,8 @@ describe('запечатанный бандл (ключ не покидает с
     assert.deepEqual(fs.readdirSync(dir), ['skills-recipient.pem'], 'временных файлов не осталось');
     const sg = signer();
     const sealed = sealBundle({ qa: '# QA' }, a.publicKey, sg.privateKey);
-    assert.deepEqual(openSealed(sealed, a, [sg.pub]), { qa: '# QA' });
+    assert.deepEqual(openSealed(sealed, a, [sg.pub]).skills, { qa: '# QA' });
+    assert.throws(() => openSealed({ ...sealed, ts: sealed.ts + 1 }, a, [sg.pub]), /подпись/, 'время упаковки подписано');
     assert.throws(() => openSealed(sealed, a, []), /незакреплённым/);
     const other = recipient(fs.mkdtempSync(path.join(os.tmpdir(), 'rec-')));
     assert.throws(() => openSealed(sealed, other, [sg.pub]));
@@ -139,10 +140,28 @@ describe('запечатанный бандл (ключ не покидает с
     assert.match(s.bundleHash(), /^[0-9a-f]{16}$/);
     assert.equal(s.get('qa').content, '# QA из бандла');
     assert.equal(s.get('qa').source, 'bundle');
+    assert.equal(s.list().find((x) => x.agent === 'qa').bundle, 'sealed');
     assert.equal(s.get('sa').source, 'builtin');
     // тот же бандл без закреплённого ключа подписи не принимается
     const s2 = createSkills(db, quiet, { dataDir, sealedDir, signers: [] });
     assert.equal(s2.bundleSource(), 'none');
+  });
+
+  test('откат на более старый подписанный бандл не принимается', () => {
+    const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), 'studio-'));
+    const sealedDir = fs.mkdtempSync(path.join(os.tmpdir(), 'sealed-'));
+    const sg = signer();
+    const db = dbm.open(dataDir);
+    const rec = createSkills(db, quiet, { dataDir, sealedDir, signers: [sg.pub] }).recipient();
+    const old = sealBundle({ qa: '# старый' }, rec.publicKey, sg.privateKey);
+    const fresh = sealBundle({ qa: '# новый' }, rec.publicKey, sg.privateKey);
+    fresh.ts = old.ts + 1000; // подпись пересчитываем ниже
+    const file = path.join(sealedDir, `${old.kid}.json`);
+    const resign = (b) => ({ ...b, sig: crypto.sign(null, Buffer.from(JSON.stringify([b.v, b.kid, b.epk, b.iv, b.tag, b.ct, b.ts])), sg.privateKey).toString('base64') });
+    fs.writeFileSync(file, JSON.stringify(resign(fresh)));
+    assert.equal(createSkills(db, quiet, { dataDir, sealedDir, signers: [sg.pub] }).get('qa').content, '# новый');
+    fs.writeFileSync(file, JSON.stringify(old));
+    assert.equal(createSkills(db, quiet, { dataDir, sealedDir, signers: [sg.pub] }).bundleSource(), 'none');
   });
 
   test('пустой запечатанный бандл не подменяет прежний', () => {
