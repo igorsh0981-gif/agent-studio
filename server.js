@@ -3,10 +3,28 @@ const https = require('https');
 const fs = require('fs');
 const fsp = require('fs').promises;
 const path = require('path');
+const crypto = require('crypto');
 
 const PORT = process.env.PORT || 3000;
 const API_KEY = process.env.ANTHROPIC_API_KEY || 'YOUR_API_KEY_HERE';
 const SESSIONS_FILE = process.env.SESSIONS_FILE || path.join(__dirname, 'sessions.json');
+// Phase 0: временный общий пароль (HTTP Basic) до выхода v5
+const STUDIO_PASSWORD = process.env.STUDIO_PASSWORD || '';
+const ALLOWED_MODELS = new Set(['claude-sonnet-4-6', 'claude-haiku-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'claude-haiku-4-5-20251001']);
+const MAX_TOKENS_CAP = 16000;
+const ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const STATIC_FILES = { '/': 'agent_studio_v4.html', '/agent_studio_v4.html': 'agent_studio_v4.html' };
+
+function passwordOk(req) {
+  if (!STUDIO_PASSWORD) return true;
+  const h = req.headers.authorization || '';
+  if (!h.startsWith('Basic ')) return false;
+  const decoded = Buffer.from(h.slice(6), 'base64').toString('utf8');
+  const pass = decoded.slice(decoded.indexOf(':') + 1);
+  const a = crypto.createHash('sha256').update(pass).digest();
+  const b = crypto.createHash('sha256').update(STUDIO_PASSWORD).digest();
+  return crypto.timingSafeEqual(a, b);
+}
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -19,19 +37,28 @@ const MIME = {
 
 // ── Sessions storage (JSON file) ────────────────────────────────────────────
 async function loadSessions() {
+  let raw;
   try {
-    const raw = await fsp.readFile(SESSIONS_FILE, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return [];
+    raw = await fsp.readFile(SESSIONS_FILE, 'utf8');
+  } catch (e) {
+    if (e.code === 'ENOENT') return [];
+    throw e;
   }
+  // Битый файл не превращаем в пустой архив: иначе следующая запись затрёт всё
+  return JSON.parse(raw);
 }
 
 async function saveSessions(sessions) {
-  await fsp.writeFile(SESSIONS_FILE, JSON.stringify(sessions, null, 2), 'utf8');
+  const tmp = SESSIONS_FILE + '.tmp';
+  await fsp.writeFile(tmp, JSON.stringify(sessions, null, 2), 'utf8');
+  await fsp.rename(tmp, SESSIONS_FILE);
 }
 
-async function saveSession(session) {
+let writeChain = Promise.resolve();
+function serialized(fn) { const run = writeChain.then(fn, fn); writeChain = run.catch(() => {}); return run; }
+
+async function saveSession(session) { return serialized(() => saveSessionUnsafe(session)); }
+async function saveSessionUnsafe(session) {
   const sessions = await loadSessions();
   const idx = sessions.findIndex(s => s.id === session.id);
   if (idx !== -1) sessions[idx] = session;
@@ -42,13 +69,24 @@ async function saveSession(session) {
   return session;
 }
 
-async function deleteSession(id) {
+async function deleteSession(id) { return serialized(() => deleteSessionUnsafe(id)); }
+async function deleteSessionUnsafe(id) {
   const sessions = await loadSessions();
   await saveSessions(sessions.filter(s => s.id !== id));
 }
 
 // ── HTTP SERVER ─────────────────────────────────────────────────────────────
 const server = http.createServer((req, res) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+  if (!passwordOk(req)) {
+    res.writeHead(401, { 'WWW-Authenticate': 'Basic realm="Agent Studio", charset="UTF-8"', 'Content-Type': 'text/plain; charset=utf-8' });
+    res.end('Требуется пароль');
+    return;
+  }
   const origin = req.headers.origin || '';
   // Railway автоматически выдаёт RAILWAY_PUBLIC_DOMAIN
   const railwayDomain = process.env.RAILWAY_PUBLIC_DOMAIN
@@ -80,7 +118,7 @@ const server = http.createServer((req, res) => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(list));
     }).catch(err => {
-      res.writeHead(500); res.end(JSON.stringify({ error: err.message }));
+      console.error(err); res.writeHead(500); res.end(JSON.stringify({ error: 'Internal error' }));
     });
     return;
   }
@@ -88,13 +126,14 @@ const server = http.createServer((req, res) => {
   // ── GET /api/sessions/:id — полная сессия с артефактами ──
   if (url.pathname.startsWith('/api/sessions/') && req.method === 'GET') {
     const id = url.pathname.replace('/api/sessions/', '');
+    if (!ID_RE.test(id)) { res.writeHead(400); res.end(JSON.stringify({ error: 'Bad id' })); return; }
     loadSessions().then(sessions => {
       const session = sessions.find(s => s.id === id);
       if (!session) { res.writeHead(404); res.end(JSON.stringify({ error: 'Not found' })); return; }
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify(session));
     }).catch(err => {
-      res.writeHead(500); res.end(JSON.stringify({ error: err.message }));
+      console.error(err); res.writeHead(500); res.end(JSON.stringify({ error: 'Internal error' }));
     });
     return;
   }
@@ -119,15 +158,22 @@ const server = http.createServer((req, res) => {
         if (!session.timestamp || !session.query) {
           res.writeHead(400); res.end(JSON.stringify({error:'Invalid session: missing timestamp or query'})); return;
         }
+        if (!ID_RE.test(session.id)) {
+          res.writeHead(400); res.end(JSON.stringify({error:'Invalid session id'})); return;
+        }
+        if (session.artifacts && typeof session.artifacts === 'object' &&
+            Object.entries(session.artifacts).some(([k, a]) => !ID_RE.test(k) || !a || (a.id !== undefined && !ID_RE.test(String(a.id))))) {
+          res.writeHead(400); res.end(JSON.stringify({error:'Invalid artifact id'})); return;
+        }
         if (session.artifacts && typeof session.artifacts !== 'object') {
           res.writeHead(400); res.end(JSON.stringify({error:'Invalid session: artifacts must be object'})); return;
         }
         saveSession(session).then(saved => {
           res.writeHead(200, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: true, id: saved.id }));
-        });
+        }).catch(err => { console.error(err); res.writeHead(500); res.end(JSON.stringify({ error: 'Internal error' })); });
       } catch (err) {
-        res.writeHead(400); res.end(JSON.stringify({ error: err.message }));
+        res.writeHead(400); res.end(JSON.stringify({ error: 'Bad request' }));
       }
     });
     return;
@@ -136,11 +182,12 @@ const server = http.createServer((req, res) => {
   // ── DELETE /api/sessions/:id — удалить сессию ──
   if (url.pathname.startsWith('/api/sessions/') && req.method === 'DELETE') {
     const id = url.pathname.replace('/api/sessions/', '');
+    if (!ID_RE.test(id)) { res.writeHead(400); res.end(JSON.stringify({ error: 'Bad id' })); return; }
     deleteSession(id).then(() => {
       res.writeHead(200, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ ok: true }));
     }).catch(err => {
-      res.writeHead(500); res.end(JSON.stringify({ error: err.message }));
+      console.error(err); res.writeHead(500); res.end(JSON.stringify({ error: 'Internal error' }));
     });
     return;
   }
@@ -156,6 +203,11 @@ const server = http.createServer((req, res) => {
       body += chunk;
     });
     req.on('end', () => {
+      let parsed;
+      try { parsed = JSON.parse(body); } catch { res.writeHead(400); res.end(JSON.stringify({ error: { message: 'Bad JSON' } })); return; }
+      if (!ALLOWED_MODELS.has(parsed.model)) { res.writeHead(400); res.end(JSON.stringify({ error: { message: 'Model not allowed' } })); return; }
+      const safe = { model: parsed.model, max_tokens: Math.min(Number(parsed.max_tokens) || 4000, MAX_TOKENS_CAP), system: parsed.system, messages: parsed.messages };
+      body = JSON.stringify(safe);
       const options = {
         hostname: 'api.anthropic.com',
         path: '/v1/messages',
@@ -179,7 +231,7 @@ const server = http.createServer((req, res) => {
       proxyReq.on('error', err => {
         console.error('API error:', err.message);
         res.writeHead(502);
-        res.end(JSON.stringify({ error: { message: err.message } }));
+        res.end(JSON.stringify({ error: { message: 'Upstream error' } }));
       });
       proxyReq.write(body);
       proxyReq.end();
@@ -188,10 +240,11 @@ const server = http.createServer((req, res) => {
   }
 
   // ── Static files ──
-  let filePath = url.pathname === '/' ? '/agent_studio_v4.html' : url.pathname;
-  filePath = path.join(__dirname, filePath);
+  const staticName = STATIC_FILES[url.pathname];
+  if (!staticName || req.method !== 'GET') { res.writeHead(404); res.end('Not found'); return; }
+  const filePath = path.join(__dirname, staticName);
   fs.readFile(filePath, (err, data) => {
-    if (err) { res.writeHead(404); res.end('Not found: ' + url.pathname); return; }
+    if (err) { res.writeHead(404); res.end('Not found'); return; }
     const ext = path.extname(filePath);
     res.writeHead(200, { 'Content-Type': MIME[ext] || 'text/plain' });
     res.end(data);

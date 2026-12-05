@@ -837,7 +837,7 @@ function setAgentStatus(agentId,status){
 }
 
 // ── CLAUDE API ────────────────────────────────────────────────────────────
-async function claude(system,userContent,historyPairs=[],maxTokens=16000){
+async function claude(system,userContent,historyPairs=[],maxTokens=16000,model='claude-sonnet-4-6'){
   const systemArr=[{type:'text',text:system,cache_control:{type:'ephemeral'}}];
   const messages=[...historyPairs,{role:'user',content:userContent}];
   let res;
@@ -913,7 +913,7 @@ async function runFullPipeline(query){
 **Критерии готовности:** <3 критерия>
 **Приоритет:** High/Medium/Low
 **Оценочный срок:** <X дней>`;
-  const {ok:ph1ok,result:pmResult_}=await runPhase('PM Brief','pm',()=>claude(pmSys,query,[],2000,'claude-haiku-4-5-20251001'));
+  const {ok:ph1ok,result:pmResult_}=await runPhase('PM Brief','pm',()=>claude(pmSys,query,[],2000,'claude-haiku-5-5'));
   const pmResult=pmResult_||'';
   pmBub.innerHTML=fmt(pmResult);
   setArtifactFiltered('brief','PM Brief',pmResult);
@@ -1187,7 +1187,7 @@ async function runFullPipeline(query){
 ## Следующие шаги (5 action items: исполнитель, срок, результат)
 ## Статус: APPROVED ✅
 Официальный деловой язык, русский.`;
-  const {ok:ph10ok,result:pmFinResult_}=await runPhase('PM финал','pm',()=>claude(pmFinSys,`## Brief:\n${pmResult}\n\n## BA summary:\n${baResult.substring(0,500)}\n\n## SA ревью:\n${saRevResult.substring(0,500)}\n\n## QA:\n${qaResult.substring(0,500)}\n\n## PM Summary: ${pmArtData.summary}\n\n## Задача: ${query}`,[],4000,'claude-haiku-4-5-20251001'));
+  const {ok:ph10ok,result:pmFinResult_}=await runPhase('PM финал','pm',()=>claude(pmFinSys,`## Brief:\n${pmResult}\n\n## BA summary:\n${baResult.substring(0,500)}\n\n## SA ревью:\n${saRevResult.substring(0,500)}\n\n## QA:\n${qaResult.substring(0,500)}\n\n## PM Summary: ${pmArtData.summary}\n\n## Задача: ${query}`,[],4000,'claude-haiku-5-5'));
   const pmFinResult=pmFinResult_||'';
   const artNames=Object.values(sessionArtifacts).map(a=>a.name);
   const pkgHtml=`${fmt(pmFinResult)}
@@ -1291,7 +1291,7 @@ function showArtifactModal(id){
   document.body.appendChild(m);
 }
 
-function openProtoNew(){const a=sessionArtifacts['proto'];if(!a)return;const w=window.open('','_blank');w.document.write(a.content);w.document.close();}
+function openProtoNew(){const a=sessionArtifacts['proto'];if(!a)return;const w=window.open('','_blank');if(!w)return;const f=w.document.createElement('iframe');f.setAttribute('sandbox','allow-scripts allow-forms');f.style.cssText='border:0;width:100%;height:100vh;display:block';f.srcdoc=a.content;w.document.body.style.margin='0';w.document.body.appendChild(f);}
 
 function downloadArtifact(id){
   const a=sessionArtifacts[id];if(!a)return;
