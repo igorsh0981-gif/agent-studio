@@ -36,7 +36,10 @@ module.exports = {
   skillsKey: env.SKILLS_KEY || '',
   telegram: {
     botToken: env.TELEGRAM_BOT_TOKEN || '',
-    webhookSecret: env.TELEGRAM_WEBHOOK_SECRET || '',
+    // Секрет вебхука можно не задавать: он выводится из токена бота (без токена его не вычислить)
+    webhookSecret: env.TELEGRAM_WEBHOOK_SECRET || (env.TELEGRAM_BOT_TOKEN
+      ? require('crypto').createHmac('sha256', env.TELEGRAM_BOT_TOKEN).update('agent-studio/webhook').digest('hex').slice(0, 48)
+      : ''),
   },
   legacySessionsFile: env.LEGACY_SESSIONS_FILE || env.SESSIONS_FILE || '',
   session: {

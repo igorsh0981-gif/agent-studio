@@ -142,7 +142,7 @@ Invite    { id, email, role, monthlyBudgetUsd|null, createdAt, expiresAt, usedAt
 
 ## Переменные окружения
 
-`MAX_ACTIVE_RUNS_PER_USER` (3), `MAX_ACTIVE_RUNS_TOTAL` (12), `TRUST_X_REAL_IP` (1 — брать адрес клиента из `X-Real-IP`; на Railway включено автоматически; `X-Forwarded-For` не используется), `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (по умолчанию `https://api.anthropic.com`; в тестах — мок), `DATA_DIR` (по умолчанию `./data`; на Railway `/app/data`), `SETUP_TOKEN`, `SKILLS_KEY` (ключ расшифровки `skills/skills.enc`), `RP_ID`/`ORIGIN` (по умолчанию из `RAILWAY_PUBLIC_DOMAIN`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET`, `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU`, `LEGACY_SESSIONS_FILE` (импорт архива v4), `NODE_ENV`.
+`MAX_ACTIVE_RUNS_PER_USER` (3), `MAX_ACTIVE_RUNS_TOTAL` (12), `TRUST_X_REAL_IP` (1 — брать адрес клиента из `X-Real-IP`; на Railway включено автоматически; `X-Forwarded-For` не используется), `ANTHROPIC_API_KEY`, `ANTHROPIC_BASE_URL` (по умолчанию `https://api.anthropic.com`; в тестах — мок), `DATA_DIR` (по умолчанию `./data`; на Railway `/app/data`), `SETUP_TOKEN`, `SKILLS_KEY` (ключ расшифровки `skills/skills.enc`), `RP_ID`/`ORIGIN` (по умолчанию из `RAILWAY_PUBLIC_DOMAIN`), `TELEGRAM_BOT_TOKEN`, `TELEGRAM_WEBHOOK_SECRET` (необязательно: если не задан, выводится из токена бота), `MODEL_OPUS`, `MODEL_SONNET`, `MODEL_HAIKU`, `LEGACY_SESSIONS_FILE` (импорт архива v4), `NODE_ENV`.
 
 ## Статика и безопасность страниц
 
