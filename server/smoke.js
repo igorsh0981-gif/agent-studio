@@ -1,7 +1,7 @@
 'use strict';
 // Проверка формата запросов на настоящем Anthropic API при запуске сервера.
 // Тесты студии работают с имитацией API, которая принимает любой запрос; здесь те же формы запросов
-// (системные блоки с кэшем, инструмент с принудительным вызовом, скриншот) уходят в настоящий API
+// (системные блоки с кэшем, инструмент, скриншот) уходят в настоящий API
 // с крошечным объёмом. В журнал — только итог и текст ошибки API, без ключа и без данных пользователей.
 const zlib = require('zlib');
 const config = require('./config');
@@ -53,15 +53,15 @@ async function one(log, name, req) {
   }
 }
 
-/** Планирование (opus, инструмент submit_plan принудительно, скриншот) и шаг агента (sonnet, текст + скриншот). */
+/** Планирование (opus, инструмент submit_plan, скриншот) и шаг агента (sonnet, текст + скриншот). */
 async function smoke(log) {
   if (!config.anthropic.apiKey || /127\.0\.0\.1|localhost/.test(config.anthropic.baseUrl)) return null;
   if (process.env.ANTHROPIC_SMOKE === '0') return null;
   const text = 'Задача: проверка. Ответь вызовом инструмента submit_plan с одним шагом агента ba.';
   const plan = await one(log, 'plan', {
-    model: config.models.opus, system: SYSTEM, maxTokens: 300,
+    model: config.models.opus, system: SYSTEM, maxTokens: 2000,
     messages: [{ role: 'user', content: [testImage(), { type: 'text', text }] }],
-    tools: [PLAN_TOOL], toolChoice: { type: 'tool', name: 'submit_plan' },
+    tools: [PLAN_TOOL],
   });
   const step = await one(log, 'step', {
     model: config.models.sonnet, system: SYSTEM, maxTokens: 30,

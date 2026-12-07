@@ -299,6 +299,19 @@ test('скриншоты: политика администратора — вы
   assert.equal(r.json.screenshotsRequireOcr, true);
 });
 
+test('модели 5.5: без принудительного вызова инструмента; ответ текстом вместо плана — повтор с напоминанием', async () => {
+  // имитация API отклоняет tool_choice «tool»/«any» у Opus 5.5 так же, как настоящий API (400)
+  const r = await member.req('POST', '/api/runs', { task: 'План без инструмента [мок: текстом]', mode: 'auto' });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const id = r.json.run.id;
+  await waitFor(async () => (await member.req('GET', `/api/runs/${id}`)).json.run.status === 'awaiting_approval');
+  const plans = mockRequests.filter((x) => /Ты — JARVIS, оркестратор/.test(x.system) && x.user.includes('План без инструмента'));
+  assert.equal(plans.length, 2, 'первый ответ текстом, второй — вызов submit_plan');
+  assert.match(plans[1].user, /нужен вызов инструмента submit_plan/);
+  assert.ok(plans.every((x) => x.maxTokens >= 16000), 'запас на рассуждение');
+  assert.equal((await member.req('POST', `/api/runs/${id}/reject`, {})).status, 200);
+});
+
 test('второй слой маскирования: телефон не ушёл в API, клиентский токен сохранён', async () => {
   const r = await member.req('GET', `/api/runs/${runId}/bundle`);
   const ba = r.json.artifacts.find((a) => a.key === 's1');

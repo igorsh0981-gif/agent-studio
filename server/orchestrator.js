@@ -194,6 +194,24 @@ function createOrchestrator({ db, events, skills, log }) {
     }
   }
 
+  /**
+   * Вызов, ответом на который должен быть инструмент. Claude Opus 5.5 не принимает принудительный вызов
+   * (tool_choice «tool»/«any» → 400), поэтому инструмент выбирается моделью (auto), а поручение говорит,
+   * что ответ — только вызов. Если модель ответила текстом, повторяем один раз с напоминанием.
+   */
+  async function callTool(run, stepId, params, toolName) {
+    const r = await callLLM(run, stepId, params);
+    if (r.toolInput) return r;
+    log.warn({ run: run.id, tool: toolName, stop: r.stopReason }, 'tool not called, retrying once');
+    const remind = `Ответ не принят: нужен вызов инструмента ${toolName}, без текста. Вызови ${toolName} сейчас.`;
+    const messages = params.messages.map((m, i) => {
+      if (i !== params.messages.length - 1) return m;
+      const content = Array.isArray(m.content) ? [...m.content, { type: 'text', text: remind }] : `${m.content}\n\n${remind}`;
+      return { ...m, content };
+    });
+    return callLLM(run, stepId, { ...params, messages });
+  }
+
   /** Оценка стоимости плана в микродолларах (цена за 1 млн токенов = микродолларов за токен). */
   function estimateMicro(plan, depth, imgTokens = 0) {
     const rounds4 = depth === 'quick' ? 4 : depth === 'standard' ? 5 : 6; // раунды × 4: 1; 1,25; 1,5
@@ -318,11 +336,12 @@ function createOrchestrator({ db, events, skills, log }) {
         ].filter(Boolean).join('\n\n');
         const ctrl = new AbortController();
         st.controllers.add(ctrl);
-        const r = await callLLM(run, null, {
-          model: config.models.opus, system: jarvisSystem(), maxTokens: 4000,
+        // запас max_tokens: у Opus 5.5 рассуждение включено всегда и расходует тот же лимит
+        const r = await callTool(run, null, {
+          model: config.models.opus, system: jarvisSystem(), maxTokens: 16000,
           messages: [{ role: 'user', content: withImages(runId, user) }],
-          tools: [PLAN_TOOL], toolChoice: { type: 'tool', name: 'submit_plan' }, signal: ctrl.signal, log,
-        }).finally(() => st.controllers.delete(ctrl));
+          tools: [PLAN_TOOL], signal: ctrl.signal, log,
+        }, 'submit_plan').finally(() => st.controllers.delete(ctrl));
         p = validatePlan(r.toolInput, run);
       }
       if (st.stopping) return;
@@ -567,8 +586,8 @@ function createOrchestrator({ db, events, skills, log }) {
     const st = state(run.id);
     st.controllers.add(ctrl);
     try {
-      const r = await callLLM(run, step.id, {
-        model: config.models.opus, maxTokens: 1500, log, signal: ctrl.signal,
+      const r = await callTool(run, step.id, {
+        model: config.models.opus, maxTokens: 8000, log, signal: ctrl.signal,
         system: jarvisSystem('Сейчас ты принимаешь работу агента. Будь требователен к сути, но не придирайся к стилю. Возвращай на доработку только при невыполненных критериях или фактических ошибках; замечания — конкретные и выполнимые.'),
         messages: [{ role: 'user', content: [
           `Задача пользователя:\n<task>\n${run.task}\n</task>`,
@@ -578,8 +597,8 @@ function createOrchestrator({ db, events, skills, log }) {
           `Результат агента:\n<result>\n${output.slice(0, 50000)}\n</result>`,
           'Ответь только вызовом инструмента review_step.',
         ].join('\n\n') }],
-        tools: [REVIEW_TOOL], toolChoice: { type: 'tool', name: 'review_step' },
-      });
+        tools: [REVIEW_TOOL],
+      }, 'review_step');
       const t = r.toolInput || {};
       return { accepted: !!t.accepted, remarks: Array.isArray(t.remarks) ? t.remarks.map(String).slice(0, 10) : [], summary: String(t.summary || '') };
     } finally {
