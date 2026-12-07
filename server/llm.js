@@ -102,6 +102,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function errorType(body) {
   try { const j = JSON.parse(body); return (j && j.error && j.error.type) || 'unknown'; } catch { return 'unknown'; }
 }
+/** Текст ошибки Anthropic для журнала: путь к полю и причина, без содержимого запроса. */
+function errorMessage(body) {
+  try { const j = JSON.parse(body); return String((j && j.error && j.error.message) || '').replace(/\s+/g, ' ').slice(0, 400); } catch { return ''; }
+}
 /** Понятный текст ошибки Anthropic API: что случилось и кто это исправляет. */
 function apiErrorText(status, body) {
   if (status === 401) return 'Anthropic API не принял ключ (401): ANTHROPIC_API_KEY на сервере недействителен или отозван. Администратору нужно выпустить новый ключ в Claude Console и заменить переменную в Railway.';
@@ -181,7 +185,7 @@ async function call({ model, system, messages, maxTokens = 4000, tools, toolChoi
     if (!res.ok) {
       const t = await res.text().catch(() => '');
       const type = errorType(t);
-      log && log.error({ status: res.status, type, body: t.slice(0, 500) }, `anthropic error ${res.status} ${type}`);
+      log && log.error({ status: res.status, type, body: t.slice(0, 500) }, `anthropic error ${res.status} ${type}: ${errorMessage(t)}`);
       // подробности ответа API — только в журнал сервера; пользователю — что случилось и кто это чинит
       throw userError(apiErrorText(res.status, t));
     }
@@ -257,4 +261,4 @@ function pickUsage(u, onlyOutput = false) {
   return r;
 }
 
-module.exports = { call, checkKey, apiErrorText, serverMask, maskMessages, maskRequest, selfTest };
+module.exports = { call, checkKey, apiErrorText, errorMessage, serverMask, maskMessages, maskRequest, selfTest };

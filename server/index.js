@@ -217,7 +217,10 @@ async function start() {
   await app.listen({ port: config.port, host: '0.0.0.0' });
   app.log.info(`Agent Studio v5: ${config.origin}`);
   if (!config.anthropic.apiKey) app.log.warn('ANTHROPIC_API_KEY не задан');
-  else llm.checkKey(app.log); // итог — в журнал, запуск не ждёт
+  else {
+    // итог — в журнал, запуск не ждёт: ключ, затем формат запросов на настоящем API
+    llm.checkKey(app.log).then((k) => (k && k.ok ? require('./smoke').smoke(app.log) : null)).catch(() => {});
+  }
   const shutdown = async (sig) => {
     app.log.info({ sig }, 'shutting down');
     events.closeAll();
