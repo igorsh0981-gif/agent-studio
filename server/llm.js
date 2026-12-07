@@ -98,6 +98,42 @@ function selfTest() {
 }
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function errorType(body) {
+  try { const j = JSON.parse(body); return (j && j.error && j.error.type) || 'unknown'; } catch { return 'unknown'; }
+}
+/** Понятный текст ошибки Anthropic API: что случилось и кто это исправляет. */
+function apiErrorText(status, body) {
+  if (status === 401) return 'Anthropic API не принял ключ (401): ANTHROPIC_API_KEY на сервере недействителен или отозван. Администратору нужно выпустить новый ключ в Claude Console и заменить переменную в Railway.';
+  if (status === 403) return 'Ключу Anthropic API не хватает прав (403): проверьте рабочее пространство и права ключа в Claude Console.';
+  if (status === 400 && /credit balance/i.test(body)) return 'На счёте Anthropic API закончились средства: пополните баланс в Claude Console (Plans & Billing).';
+  if (status === 400) return 'Anthropic API отклонил запрос (слишком длинный контекст или неверные параметры)';
+  if (status === 404) return 'Anthropic API не нашёл модель (404): проверьте названия моделей в настройках сервера.';
+  if (status === 413) return 'Запрос к Anthropic API слишком большой (413): уменьшите задачу или число скриншотов.';
+  return `Anthropic API вернул ошибку ${status}`;
+}
+
+/**
+ * Проверка ключа при запуске: GET /v1/models. В журнал — только итог (код и тип ошибки), не ключ.
+ * Запуск не останавливает: студия работает, но администратор видит причину в журнале.
+ */
+async function checkKey(log) {
+  if (!config.anthropic.apiKey || /127\.0\.0\.1|localhost/.test(config.anthropic.baseUrl)) return null;
+  try {
+    const res = await fetch(`${config.anthropic.baseUrl}/v1/models?limit=1`, {
+      headers: { 'x-api-key': config.anthropic.apiKey, 'anthropic-version': config.anthropic.version },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const t = await res.text().catch(() => '');
+    if (res.ok) { log.info('anthropic key check: ok'); return { ok: true, status: res.status }; }
+    const type = errorType(t);
+    log.error({ status: res.status, type }, `anthropic key check: rejected ${res.status} ${type}`);
+    return { ok: false, status: res.status, type };
+  } catch (e) {
+    log.warn({ err: e.message }, 'anthropic key check: no connection');
+    return { ok: false, status: 0, type: 'network' };
+  }
+}
 /** Ошибка с текстом, который можно показать пользователю */
 function userError(message, extra = {}) { return Object.assign(new Error(message), { expose: true }, extra); }
 
@@ -144,9 +180,10 @@ async function call({ model, system, messages, maxTokens = 4000, tools, toolChoi
     }
     if (!res.ok) {
       const t = await res.text().catch(() => '');
-      log && log.error({ status: res.status, body: t.slice(0, 500) }, 'anthropic error');
-      // подробности ответа API — только в журнал сервера
-      throw userError(res.status === 400 ? 'Anthropic API отклонил запрос (слишком длинный контекст или неверные параметры)' : `Anthropic API вернул ошибку ${res.status}`);
+      const type = errorType(t);
+      log && log.error({ status: res.status, type, body: t.slice(0, 500) }, `anthropic error ${res.status} ${type}`);
+      // подробности ответа API — только в журнал сервера; пользователю — что случилось и кто это чинит
+      throw userError(apiErrorText(res.status, t));
     }
     const result = await readStream(res, onDelta);
     result.maskedCount = masked.count;
@@ -220,4 +257,4 @@ function pickUsage(u, onlyOutput = false) {
   return r;
 }
 
-module.exports = { call, serverMask, maskMessages, maskRequest, selfTest };
+module.exports = { call, checkKey, apiErrorText, serverMask, maskMessages, maskRequest, selfTest };

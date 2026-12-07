@@ -145,3 +145,13 @@ describe('маскирование запроса и изображения', ()
     assert.throws(() => llm.maskRequest('sys', [{ role: 'user', content: [{ type: 'document', source: {} }] }]), /нельзя отправить/);
   });
 });
+
+describe('ошибки Anthropic API — понятный текст', () => {
+  test('401, 403, баланс, 400 и прочие коды', () => {
+    assert.match(llm.apiErrorText(401, '{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}'), /ключ.*недействителен.*Claude Console.*Railway/);
+    assert.match(llm.apiErrorText(403, ''), /прав/);
+    assert.match(llm.apiErrorText(400, '{"error":{"message":"Your credit balance is too low to access the Anthropic API."}}'), /закончились средства/);
+    assert.match(llm.apiErrorText(400, '{}'), /отклонил запрос/);
+    assert.equal(llm.apiErrorText(418, ''), 'Anthropic API вернул ошибку 418');
+  });
+});

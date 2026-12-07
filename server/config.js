@@ -17,7 +17,8 @@ module.exports = {
   rpName: 'Agent Studio',
   dataDir: env.DATA_DIR || (env.RAILWAY_VOLUME_MOUNT_PATH || path.join(__dirname, '..', 'data')),
   anthropic: {
-    apiKey: env.ANTHROPIC_API_KEY || '',
+    // ключ, вставленный в Railway с пробелами, переводом строки или в кавычках, Anthropic не примет (401)
+    apiKey: String(env.ANTHROPIC_API_KEY || '').trim().replace(/^(["'])(.*)\1$/, '$2').trim(),
     baseUrl: (env.ANTHROPIC_BASE_URL || 'https://api.anthropic.com').replace(/\/$/, ''),
     version: '2023-06-01',
   },
