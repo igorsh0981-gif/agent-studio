@@ -638,12 +638,13 @@
         }); }); });
         allBtn.disabled = !words.length;
         var found = findBoxes(blocks, kOcr);
-        addUnique(boxes, found);
+        var added = addUnique(boxes, found);
         ocrState = 'ok';
         check.disabled = false;
-        setStatus(found.length
-          ? 'Закрашено автоматически: ' + summary(found) + '. Проверьте скриншот и закрасьте то, что пропущено (лица, подписи, QR-коды, суммы — по необходимости).'
-          : 'Автоматически ничего не найдено. Проверьте скриншот и закрасьте персональные данные сами.');
+        var tail = '. Проверьте скриншот и закрасьте то, что пропущено (лица, подписи, QR-коды, суммы — по необходимости).';
+        setStatus(added.length ? 'Закрашено автоматически: ' + summary(added) + tail
+          : found.length ? 'Найденное автопоиском уже закрыто вашими закрасками' + tail
+            : 'Автоматически ничего не найдено. Проверьте скриншот и закрасьте персональные данные сами.');
         syncOk();
         draw();
       }
