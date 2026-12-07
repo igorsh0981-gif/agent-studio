@@ -4,7 +4,7 @@ import { store, setTheme, setUser, setAgents, subscribe } from './state.js';
 import { Sound } from './sound.js';
 import { swapView, bootSequence, reduced } from './motion.js';
 import { mountLogin, mountSetup, mountInvite } from './views/auth.js';
-import { mountStudio, forgetLocalFound } from './views/studio.js';
+import { mountStudio, forgetLocalFound, forgetShots } from './views/studio.js';
 import { purgeMaskTables } from './masking.js';
 import { mountCabinet } from './views/cabinet.js';
 import { mountProfile } from './views/profile.js';
@@ -22,7 +22,16 @@ function closeOverlays() {
 function forgetSensitive() {
   purgeMaskTables({ all: true });
   forgetLocalFound();
+  forgetShots();
 }
+// Файл, брошенный мимо поля задачи, не должен открываться вместо студии (и уводить со страницы)
+function blockFileDrop(e) {
+  if (e.defaultPrevented || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+  e.preventDefault();
+  if (e.type === 'dragover') e.dataTransfer.dropEffect = 'none';
+}
+window.addEventListener('dragover', blockFileDrop);
+window.addEventListener('drop', blockFileDrop);
 
 const root = document.getElementById('root');
 let current = null; // { name, view }

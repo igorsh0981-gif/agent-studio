@@ -37,3 +37,7 @@
 @media (prefers-reduced-motion:reduce){.shots-overlay{backdrop-filter:none}}
 .dockin .shots-attach{border:0;min-width:36px;align-self:flex-end}
 .shots-row{margin-top:8px}
+.shots-stage.zoomed{justify-content:flex-start}
+.shots-stage.zoomed .shots-canvas{max-width:none;max-height:none;height:auto}
+.shots-canvas.moving{touch-action:pan-x pan-y;cursor:grab}
+.shots-btn[aria-pressed="true"]{background:var(--accent,#2f6fed);border-color:var(--accent,#2f6fed);color:var(--accent-text,#fff)}

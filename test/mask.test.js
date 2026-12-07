@@ -673,6 +673,34 @@ describe('spans — где в тексте персональные данные
     for (const s of M.spans(t)) for (let i = s.start; i < s.end; i++) covered.add(i);
     for (const i of [0, 3, 8, 11, 13, 25]) assert.ok(covered.has(i), `символ ${i} «${t[i]}» закрыт`);
   });
+  test('после закраски по spans текстовый маскировщик в остатке ничего не находит', () => {
+    const blackout = (t) => {
+      const a = Array.from(t);
+      for (const sp of M.spans(t)) for (let i = sp.start; i < sp.end; i++) a[i] = '█';
+      return a.join('');
+    };
+    const cases = [
+      'Карта:8600123456789012Тел:+998901234567',
+      'Тел +998 90 123 45 67 и ещё +998 90 123 45 67, карта 8600 1234 5678 9012 / 8600-1234-5678-9012',
+      'Получатель Каримов Азиз Рустамович, ПИНФЛ 31234567890123, паспорт AA1234567',
+      'Счёт 20208000900123456001 ИНН 301234567 карта 9860123456789015',
+      'CVV 123, срок 12/27, карта 4111 1111 1111 1111',
+      'пароль: Qwerty!2024 токен sk-ant-api03-abcdefghijklmnopqrstuvwxyz012345',
+      'a.karimov@mail.uz,b.aliev@mail.uz;+998901112233',
+      '8600 1234 5678 9012 8600 1234 5678 9012',
+    ];
+    for (const t of cases) {
+      const rest = blackout(t);
+      const r = M.mask(rest, M.newState());
+      assert.deepEqual(r.found, [], `осталось видно в «${rest}»: ${JSON.stringify(r.found)}`);
+      // и хвосты номеров не видны (раньше вторая карта подряд оставалась открытой на 12 цифр)
+      const digitsOf = (x) => x.replace(/\D/g, '');
+      for (const v of ['8600123456789012', '998901234567', '31234567890123', '20208000900123456001', '4111111111111111']) {
+        if (digitsOf(t).includes(v)) assert.ok(!digitsOf(rest).includes(v.slice(-8)), `хвост «${v}» виден в «${rest}»`);
+      }
+    }
+  });
+
   test('слишком длинная строка — закрывается целиком (лучше лишнее, чем пропуск)', () => {
     const t = 'x'.repeat(700) + ' 8600 1234 5678 9012';
     assert.deepEqual(M.spans(t), [{ start: 0, end: t.length, type: 'КАРТА' }]);

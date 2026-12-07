@@ -6,6 +6,7 @@
 
 const crypto = require('crypto');
 const { HttpError } = require('./util');
+const { getSetting } = require('./db');
 
 const LIMITS = Object.freeze({
   maxCount: 4,            // скриншотов на задачу
@@ -18,18 +19,35 @@ const MEDIA = Object.freeze(['image/png', 'image/jpeg']);
 const SERVER_IMAGE = Symbol('agent-studio.server-image');
 
 const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
-// Блоки PNG, которые нужны для отображения; текст (tEXt/iTXt/zTXt), eXIf, время и прочее вырезаем
-const PNG_KEEP = new Set(['IHDR', 'PLTE', 'IDAT', 'IEND', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'iCCP', 'sBIT', 'pHYs', 'bKGD']);
+// Блоки PNG, нужные для отображения. Текст (tEXt/iTXt/zTXt), eXIf, время, ICC-профиль (iCCP несёт
+// произвольное имя и сжатые данные) и прочие вспомогательные блоки вырезаем.
+const PNG_KEEP = new Set(['IHDR', 'PLTE', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'IDAT', 'IEND']);
 
 function bad(msg) { return new HttpError(400, 'validation', msg); }
 
-/** PNG: проверка структуры, размеры из IHDR, только нужные блоки. */
+const CRC_TABLE = (() => {
+  const t = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    t[n] = c >>> 0;
+  }
+  return t;
+})();
+function crc32(buf) {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) c = CRC_TABLE[(c ^ buf[i]) & 0xff] ^ (c >>> 8);
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+/** PNG: структура и контрольные суммы блоков, размеры из IHDR, только нужные блоки; всё после IEND отбрасывается. */
 function cleanPng(buf) {
-  if (buf.length < 33 || !buf.subarray(0, 8).equals(PNG_SIG)) throw bad('Скриншот повреждён или не PNG');
+  if (buf.length < 45 || !buf.subarray(0, 8).equals(PNG_SIG)) throw bad('Скриншот повреждён или не PNG');
   const parts = [PNG_SIG];
   let pos = 8;
   let width = 0;
   let height = 0;
+  let idat = 0;
   let sawEnd = false;
   let first = true;
   while (pos + 12 <= buf.length) {
@@ -37,33 +55,51 @@ function cleanPng(buf) {
     const type = buf.toString('latin1', pos + 4, pos + 8);
     const end = pos + 12 + len;
     if (len > buf.length || end > buf.length || !/^[A-Za-z]{4}$/.test(type)) throw bad('Скриншот повреждён');
+    if (crc32(buf.subarray(pos + 4, pos + 8 + len)) !== buf.readUInt32BE(pos + 8 + len)) throw bad('Скриншот повреждён');
     if (first) {
       if (type !== 'IHDR' || len !== 13) throw bad('Скриншот повреждён');
       width = buf.readUInt32BE(pos + 8);
       height = buf.readUInt32BE(pos + 12);
       first = false;
+    } else if (type === 'IHDR') {
+      throw bad('Скриншот повреждён');
     }
+    if (type === 'IDAT') idat++;
     if (PNG_KEEP.has(type)) parts.push(buf.subarray(pos, end));
     pos = end;
     if (type === 'IEND') { sawEnd = true; break; }
   }
-  if (!sawEnd) throw bad('Скриншот повреждён');
+  if (!sawEnd || !idat) throw bad('Скриншот повреждён');
   return { data: Buffer.concat(parts), width, height };
 }
 
-/** JPEG: проверка маркеров, размеры из SOF, без APP1–APP15 (EXIF, XMP) и комментариев. */
+// APP0 «JFIF» ровно 16 байт — без встроенной миниатюры (она могла бы быть незакрашенной копией)
+function isPlainJfif(buf, pos, len) {
+  return len === 16 && buf.toString('latin1', pos + 4, pos + 9) === 'JFIF\0' && buf[pos + 16] === 0 && buf[pos + 17] === 0;
+}
+
+/**
+ * JPEG: проход по всем маркерам, включая промежутки между сканами (прогрессивный JPEG),
+ * размеры из SOF, без APP-блоков (EXIF, XMP, ICC, миниатюры) и комментариев; всё после EOI отбрасывается.
+ */
 function cleanJpeg(buf) {
   if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) throw bad('Скриншот повреждён или не JPEG');
   const parts = [buf.subarray(0, 2)];
   let pos = 2;
   let width = 0;
   let height = 0;
+  let scans = 0;
   for (;;) {
-    if (pos + 4 > buf.length || buf[pos] !== 0xff) throw bad('Скриншот повреждён');
-    while (buf[pos + 1] === 0xff && pos + 2 < buf.length) pos++; // заполняющие 0xFF
+    if (pos + 2 > buf.length || buf[pos] !== 0xff) throw bad('Скриншот повреждён');
+    while (pos + 2 < buf.length && buf[pos + 1] === 0xff) pos++; // заполняющие 0xFF
     const marker = buf[pos + 1];
-    if (marker === 0xd9) throw bad('Скриншот повреждён'); // EOI до данных
-    if (marker >= 0xd0 && marker <= 0xd7) throw bad('Скриншот повреждён');
+    if (marker === 0xd9) { // EOI
+      if (!scans) throw bad('Скриншот повреждён');
+      parts.push(buf.subarray(pos, pos + 2));
+      break;
+    }
+    if ((marker >= 0xd0 && marker <= 0xd8) || marker === 0x00 || marker === 0x01) throw bad('Скриншот повреждён');
+    if (pos + 4 > buf.length) throw bad('Скриншот повреждён');
     const len = buf.readUInt16BE(pos + 2);
     const end = pos + 2 + len;
     if (len < 2 || end > buf.length) throw bad('Скриншот повреждён');
@@ -73,13 +109,24 @@ function cleanJpeg(buf) {
       height = buf.readUInt16BE(pos + 5);
       width = buf.readUInt16BE(pos + 7);
     }
-    const drop = (marker >= 0xe1 && marker <= 0xef) || marker === 0xfe;
-    if (marker === 0xda) { // SOS: дальше сжатые данные до конца файла
-      parts.push(buf.subarray(pos));
-      break;
-    }
+    const isApp = marker >= 0xe0 && marker <= 0xef;
+    const drop = marker === 0xfe || (isApp && !(marker === 0xe0 && isPlainJfif(buf, pos, len)));
     if (!drop) parts.push(buf.subarray(pos, end));
     pos = end;
+    if (marker === 0xda) { // SOS: сжатые данные скана до следующего маркера
+      if (!width || !height) throw bad('Скриншот повреждён');
+      scans++;
+      const start = pos;
+      for (;;) {
+        if (pos + 1 >= buf.length) throw bad('Скриншот повреждён'); // нет EOI
+        if (buf[pos] !== 0xff) { pos++; continue; }
+        const n = buf[pos + 1];
+        if (n === 0x00 || (n >= 0xd0 && n <= 0xd7)) { pos += 2; continue; } // байт-вставка или RST
+        if (n === 0xff) { pos++; continue; }
+        break;
+      }
+      parts.push(buf.subarray(start, pos));
+    }
   }
   if (!width || !height) throw bad('Скриншот повреждён');
   return { data: Buffer.concat(parts), width, height };
@@ -90,9 +137,10 @@ function cleanJpeg(buf) {
  * @param {Array} list — [{ mediaType, data (base64), redaction: { auto, manual, ocr } }]
  * @returns {Array<{ mediaType, data: Buffer, width, height, bytes, redaction }>}
  */
-function parseImages(list) {
-  if (list == null) return [];
+function parseImages(list, policy = DEFAULT_POLICY) {
+  if (list == null || (Array.isArray(list) && !list.length)) return [];
   if (!Array.isArray(list)) throw bad('Некорректный список скриншотов');
+  if (!policy.enabled) throw new HttpError(403, 'forbidden', 'Скриншоты к задачам отключены администратором');
   if (list.length > LIMITS.maxCount) throw bad(`Не больше ${LIMITS.maxCount} скриншотов на задачу`);
   return list.map((it, i) => {
     const n = i + 1;
@@ -123,8 +171,19 @@ function parseImages(list) {
       confirmed: r.confirmed === true,
     };
     if (!redaction.confirmed) throw bad(`Скриншот ${n}: подтвердите, что персональные данные закрашены`);
+    if (policy.requireOcr && redaction.ocr !== 'ok') throw bad(`Скриншот ${n}: автопоиск персональных данных не выполнен, а администратор требует его — приложите скриншот с устройства, где автопоиск работает`);
     return { mediaType, data: c.data, width: c.width, height: c.height, bytes: c.data.length, redaction };
   });
+}
+
+/** Политика студии (кабинет администратора): скриншоты разрешены; приложить можно только после автопоиска. */
+const DEFAULT_POLICY = Object.freeze({ enabled: true, requireOcr: true });
+function getPolicy(db) {
+  const v = getSetting(db, 'screenshotsPolicy', null);
+  return {
+    enabled: v && typeof v.enabled === 'boolean' ? v.enabled : DEFAULT_POLICY.enabled,
+    requireOcr: v && typeof v.requireOcr === 'boolean' ? v.requireOcr : DEFAULT_POLICY.requireOcr,
+  };
 }
 
 /** Примерная цена изображения во входных токенах (формула Anthropic: ширина × высота / 750). */
@@ -163,4 +222,4 @@ function createImageStore(db) {
   };
 }
 
-module.exports = { LIMITS, MEDIA, SERVER_IMAGE, parseImages, imageTokens, createImageStore, cleanPng, cleanJpeg };
+module.exports = { LIMITS, MEDIA, SERVER_IMAGE, DEFAULT_POLICY, getPolicy, parseImages, imageTokens, createImageStore, cleanPng, cleanJpeg };

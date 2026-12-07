@@ -4,7 +4,7 @@
 // закрашенной копии, показ в прогоне. Проверка пикселями: на отправленной копии в местах
 // персональных данных — чёрный, в остальных местах — исходное изображение.
 const {
-  test, expect, ADMIN, ensureAdmin, loginInPage, watchConsole, sendTask,
+  test, expect, ADMIN, ensureAdmin, adminApi, loginInPage, watchConsole, sendTask,
 } = require('./helpers');
 
 // Синтетический «экран банка»: крупный текст, известные координаты строк
@@ -120,6 +120,64 @@ test.describe('Скриншоты к задаче', () => {
     expect(res.headers()['cache-control']).toContain('no-store');
     expect((await page.request.get(`/api/runs/${run.id}/images/2`)).status()).toBe(404);
     expect(errors, 'ошибки консоли (в том числе CSP)').toEqual([]);
+  });
+
+  test('«Закрасить весь текст» одним действием и отмена его; после выхода прикреплённое забыто', async ({ page, browser }) => {
+    test.setTimeout(150_000);
+    const errors = watchConsole(page);
+    const shot = await makeScreenshot(browser);
+    await loginInPage(page, ADMIN);
+    await page.locator('#shot-input').setInputFiles({ name: 'screen.png', mimeType: 'image/png', buffer: shot.png });
+    const dlg = page.getByRole('dialog', { name: 'Закрасьте персональные данные' });
+    await expect(dlg.locator('.shots-status')).toContainText('Закрашено автоматически', { timeout: 90_000 });
+    // остальная страница недоступна, пока открыт редактор
+    expect(await page.evaluate(() => document.querySelector('#root').inert)).toBe(true);
+    const undo = dlg.getByRole('button', { name: '↶ Отменить действие' });
+    await expect(undo).toBeDisabled();
+    await dlg.getByRole('button', { name: '▇ Закрасить весь текст' }).click();
+    await expect(undo).toBeEnabled();
+    await dlg.getByRole('button', { name: '🔍 Увеличить' }).click();
+    await expect(dlg.getByRole('button', { name: '✋ Двигать' })).toBeVisible();
+    await dlg.getByRole('button', { name: '🔍 Уменьшить' }).click();
+    await dlg.getByLabel('Я проверил: персональных данных на скриншоте не осталось').check();
+    await dlg.getByRole('button', { name: 'Прикрепить' }).click();
+    await expect(page.locator('#dock-shots .shots-thumb')).toHaveCount(1);
+    expect(await page.evaluate(() => document.querySelector('#root').inert)).toBe(false);
+    // весь текст — чёрный, включая сумму и комиссию (автопоиск их не трогает)
+    // миниатюра — та самая копия, что уйдёт на сервер (blob: того же источника); CSP не пускает fetch(blob:)
+    const b64 = await page.locator('#dock-shots .shots-thumb img').evaluate(async (img) => {
+      await img.decode();
+      const c = document.createElement('canvas');
+      c.width = img.naturalWidth; c.height = img.naturalHeight;
+      c.getContext('2d').drawImage(img, 0, 0);
+      return c.toDataURL('image/png').split(',')[1];
+    });
+    for (const id of ['v-fee', 'v-sum']) {
+      expect(await blackShare(page, b64, 'image/png', shot.boxes[id]), `закрашено: ${id}`).toBeGreaterThan(0.95);
+    }
+    // выход: прикреплённый скриншот не остаётся для следующего пользователя
+    await page.goto('/#profile');
+    await page.getByRole('button', { name: 'Выйти', exact: true }).click();
+    await expect(page).toHaveURL(/#login/);
+    await loginInPage(page, ADMIN);
+    await expect(page.locator('#dock-shots .shots-thumb')).toHaveCount(0);
+    expect(errors).toEqual([]);
+  });
+
+  test('администратор выключил скриншоты — скрепки нет, сервер отклоняет; включил — снова есть', async ({ page, playwright }) => {
+    const admin = await adminApi(playwright);
+    const base = (await admin.get('/api/admin/settings')).json;
+    try {
+      await admin.put('/api/admin/settings', { ...base, screenshotsEnabled: false }, { stepup: true });
+      await loginInPage(page, ADMIN);
+      await expect(page.locator('#shot-btn')).toBeHidden();
+      const r = await admin.post('/api/runs', { task: 'Скриншоты выключены', mode: 'auto', images: [{ mediaType: 'image/png', data: 'AAAA', redaction: { confirmed: true, ocr: 'ok' } }] }, { expectOk: false });
+      expect(r.status).toBe(403);
+    } finally {
+      await admin.put('/api/admin/settings', { ...base, screenshotsEnabled: true, screenshotsRequireOcr: true }, { stepup: true });
+    }
+    await page.reload();
+    await expect(page.locator('#shot-btn')).toBeVisible();
   });
 
   test('отмена редактора ничего не прикрепляет; без входа изображение прогона недоступно', async ({ page, browser, playwright }) => {

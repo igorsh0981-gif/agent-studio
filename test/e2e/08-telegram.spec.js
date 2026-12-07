@@ -93,6 +93,7 @@ test.describe('Telegram Mini App', () => {
     await page.route(TG_SCRIPT, (r) => r.fulfill({ contentType: 'application/javascript', body: stub('query_id=AAE&user=%7B%22id%22%3A42%7D&hash=x') }));
     await page.route('**/api/tg/auth', (r) => r.fulfill({ json: { user: { id: 'u1', name: 'Тест Телеграм', role: 'member' }, csrf: 'csrf-tg' } }));
     await page.route('**/api/agents', (r) => r.fulfill({ json: { agents: [] } }));
+    await page.route('**/api/screenshots/policy', (r) => r.fulfill({ json: { enabled: true, requireOcr: true, maxCount: 4 } }));
     await page.route('**/api/runs', (r) => {
       if (r.request().method() !== 'POST') return r.fulfill({ json: { runs: [] } });
       runBody = r.request().postDataJSON();

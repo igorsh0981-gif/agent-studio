@@ -260,6 +260,45 @@ test('скриншоты: хранятся с прогоном, уходят JAR
   assert.equal((await member.req('GET', `/api/runs/${id}/images/2`)).status, 404);
 });
 
+test('скриншоты: политика администратора — выключить, требовать автопоиск, вернуть', async () => {
+  const { png } = require('./fixtures');
+  const shot = (ocr) => ({ mediaType: 'image/png', data: png(40, 40).toString('base64'), redaction: { auto: 0, manual: 2, ocr, confirmed: true } });
+  let r = await member.req('GET', '/api/screenshots/policy');
+  assert.deepEqual(r.json, { enabled: true, requireOcr: true, maxCount: 4 });
+  assert.equal((await jar().req('GET', '/api/screenshots/policy')).status, 401);
+  // по умолчанию без автопоиска нельзя
+  r = await member.req('POST', '/api/runs', { task: 'Политика: без автопоиска', mode: 'auto', images: [shot('failed')] });
+  assert.equal(r.status, 400);
+  assert.match(r.json.error.message, /автопоиск/);
+  // настройки меняет только администратор с подтверждением
+  const base = (await admin.req('GET', '/api/admin/settings')).json;
+  assert.equal(base.screenshotsEnabled, true);
+  assert.equal((await member.req('PUT', '/api/admin/settings', { ...base, screenshotsEnabled: false })).status, 403);
+  r = await admin.req('PUT', '/api/admin/settings', { ...base, screenshotsEnabled: 'нет', password: PASS });
+  assert.equal(r.status, 400);
+  r = await admin.req('PUT', '/api/admin/settings', { ...base, screenshotsEnabled: false, password: PASS });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  assert.equal(r.json.screenshotsEnabled, false);
+  assert.equal(r.json.screenshotsRequireOcr, true);
+  assert.equal((await member.req('GET', '/api/screenshots/policy')).json.enabled, false);
+  r = await member.req('POST', '/api/runs', { task: 'Политика: выключено', mode: 'auto', images: [shot('ok')] });
+  assert.equal(r.status, 403);
+  assert.match(r.json.error.message, /отключены/);
+  // включено, автопоиск не обязателен — ручная закраска принимается
+  r = await admin.req('PUT', '/api/admin/settings', { ...base, screenshotsEnabled: true, screenshotsRequireOcr: false, password: PASS });
+  assert.equal(r.status, 200);
+  r = await member.req('POST', '/api/runs', { task: 'Политика: ручная закраска', mode: 'auto', images: [shot('unavailable')] });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const manualId = r.json.run.id;
+  await waitFor(async () => (await member.req('GET', `/api/runs/${manualId}`)).json.run.status === 'awaiting_approval');
+  assert.equal((await member.req('POST', `/api/runs/${manualId}/reject`, {})).status, 200);
+  // без полей скриншотов настройка не сбрасывается
+  r = await admin.req('PUT', '/api/admin/settings', { globalMonthlyBudgetUsd: base.globalMonthlyBudgetUsd, defaultUserBudgetUsd: base.defaultUserBudgetUsd, password: PASS });
+  assert.equal(r.json.screenshotsRequireOcr, false);
+  r = await admin.req('PUT', '/api/admin/settings', { ...base, password: PASS });
+  assert.equal(r.json.screenshotsRequireOcr, true);
+});
+
 test('второй слой маскирования: телефон не ушёл в API, клиентский токен сохранён', async () => {
   const r = await member.req('GET', `/api/runs/${runId}/bundle`);
   const ba = r.json.artifacts.find((a) => a.key === 's1');

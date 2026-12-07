@@ -3,7 +3,7 @@
 const { test, describe } = require('node:test');
 const assert = require('node:assert/strict');
 const { png, chunk } = require('./fixtures');
-const { parseImages, cleanPng, cleanJpeg, imageTokens, LIMITS, SERVER_IMAGE } = require('../server/images');
+const { parseImages, cleanPng, cleanJpeg, imageTokens, LIMITS, SERVER_IMAGE, DEFAULT_POLICY } = require('../server/images');
 const llm = require('../server/llm');
 
 function seg(marker, payload) {
@@ -39,6 +39,60 @@ describe('скриншоты: формат и метаданные', () => {
     assert.ok(!c.data.includes(Buffer.from('GPS')));
     assert.ok(!c.data.includes(Buffer.from('comment')));
     assert.ok(c.data.includes(Buffer.from('JFIF')));
+  });
+
+  test('PNG: контрольная сумма, обязательный IDAT, без iCCP, без хвоста после IEND', () => {
+    const good = png(20, 20);
+    const broken = Buffer.from(good); broken[broken.length - 20] ^= 0xff; // байт внутри IDAT
+    assert.throws(() => cleanPng(broken), /повреждён/);
+    const crc = Buffer.from(good); crc[8 + 8 + 13] ^= 1; // CRC блока IHDR
+    assert.throws(() => cleanPng(crc), /повреждён/);
+    const sig = good.subarray(0, 8);
+    const ihdr = good.subarray(8, 8 + 25);
+    const iend = good.subarray(good.length - 12);
+    assert.throws(() => cleanPng(Buffer.concat([sig, ihdr, chunk('tEXt', Buffer.from('x\0y')), iend])), /повреждён/);
+    assert.throws(() => cleanPng(Buffer.concat([sig, ihdr, ihdr, good.subarray(33)])), /повреждён/);
+    const icc = png(20, 20, [chunk('iCCP', Buffer.from('Каримов Алишер\0\0xxxx'))]);
+    const tail = Buffer.concat([icc, Buffer.from('после IEND: +998901234567')]);
+    const c = cleanPng(tail);
+    assert.ok(!c.data.includes(Buffer.from('iCCP')));
+    assert.ok(!c.data.includes(Buffer.from('998901234567')));
+    assert.ok(c.data.subarray(c.data.length - 12).equals(iend));
+  });
+
+  test('JPEG: APP и комментарии между сканами, миниатюра JFIF и хвост после EOI вырезаются', () => {
+    const sof = Buffer.from([8, 0, 32, 0, 32, 1, 1, 0x11, 0]);
+    const thumbJfif = seg(0xe0, Buffer.concat([Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01', 'latin1'), Buffer.from([2, 1]), Buffer.alloc(6, 0x77)]));
+    const scan = Buffer.from([0x11, 0xff, 0x00, 0x22, 0xff, 0xd0, 0x33]); // байт-вставка и RST остаются
+    const src = Buffer.concat([Buffer.from([0xff, 0xd8]), thumbJfif, seg(0xdb, Buffer.alloc(65, 1)), seg(0xc2, sof),
+      seg(0xc4, Buffer.alloc(20, 0)), seg(0xda, Buffer.from([1, 1, 0, 0, 63, 0])), scan,
+      seg(0xfe, Buffer.from('между сканами: ПИНФЛ 31234567890123', 'utf8')),
+      seg(0xe1, Buffer.from('Exif\0\0после скана', 'utf8')),
+      seg(0xc4, Buffer.alloc(20, 0)), seg(0xda, Buffer.from([1, 1, 0, 0, 63, 0])), Buffer.from([0x44, 0x55]),
+      Buffer.from([0xff, 0xd9]), Buffer.from('хвост: 8600123456789012', 'utf8')]);
+    const c = cleanJpeg(src);
+    assert.equal(c.width, 32);
+    assert.ok(!c.data.includes(Buffer.from('31234567890123')));
+    assert.ok(!c.data.includes(Buffer.from('Exif')));
+    assert.ok(!c.data.includes(Buffer.from('JFIF')), 'APP0 с миниатюрой удалён');
+    assert.ok(!c.data.includes(Buffer.from('8600123456789012')));
+    assert.ok(c.data.includes(scan));
+    assert.deepEqual([...c.data.subarray(c.data.length - 2)], [0xff, 0xd9]);
+    // без EOI, скан до SOF, RST вне скана — отказ
+    assert.throws(() => cleanJpeg(src.subarray(0, src.indexOf(Buffer.from([0xff, 0xd9]))) ), /повреждён/);
+    assert.throws(() => cleanJpeg(Buffer.concat([Buffer.from([0xff, 0xd8]), seg(0xda, Buffer.from([1, 1, 0, 0, 63, 0])), Buffer.from([1, 0xff, 0xd9])])), /повреждён/);
+    assert.throws(() => cleanJpeg(Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xd0]), seg(0xc0, sof)])), /повреждён/);
+  });
+
+  test('политика администратора: выключено — 403; автопоиск обязателен — без него 400', () => {
+    assert.deepEqual(DEFAULT_POLICY, { enabled: true, requireOcr: true });
+    const failed = ok(png(20, 20), 'image/png', { auto: 0, manual: 3, ocr: 'failed', confirmed: true });
+    assert.throws(() => parseImages([ok(png(20, 20))], { enabled: false, requireOcr: false }), (e) => e.status === 403 && /отключены/.test(e.message));
+    assert.deepEqual(parseImages([], { enabled: false, requireOcr: true }), [], 'без скриншотов политика не мешает');
+    assert.throws(() => parseImages([failed]), /автопоиск/);
+    assert.throws(() => parseImages([{ ...failed, redaction: { confirmed: true } }]), /автопоиск/, 'ocr не указан');
+    const [im] = parseImages([failed], { enabled: true, requireOcr: false });
+    assert.equal(im.redaction.ocr, 'failed');
   });
 
   test('parseImages: тип, размер, стороны, количество, подтверждение закраски', () => {

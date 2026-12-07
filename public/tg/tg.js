@@ -488,7 +488,16 @@
 
   // ───────────────────────── экран: блокировки ─────────────────────────
 
+  /** Сессия закончилась: редактор закрыт, прикреплённые скриншоты забыты. */
+  function forgetShots() {
+    if (window.Shots) window.Shots.closeAll();
+    const list = (S.draft && S.draft.shots) || [];
+    list.forEach((sh) => URL.revokeObjectURL(sh.url));
+    if (S.draft) S.draft.shots = [];
+  }
+
   function screenBlocked(kind, message) {
+    forgetShots();
     runCleanup();
     setMain(null);
     setBack(null);
@@ -728,6 +737,7 @@
     if (!Array.isArray(d.shots)) d.shots = [];
     const Shots = window.Shots || null;
     let shotBusy = false;
+    let shotsAllowed = null; // политика администратора
     const shotInput = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/*', multiple: true, hidden: true });
     const shotThumbs = h('div', { class: 'shots-thumbs', 'aria-label': 'Прикреплённые скриншоты' });
     const shotBtn = h('button', { type: 'button', class: 'btn', on: { click: () => shotInput.click() } }, '📎 Прикрепить скриншот');
@@ -736,8 +746,9 @@
         h('img', { src: sh.url, alt: `Скриншот ${i + 1}, данные закрашены` }),
         h('button', { type: 'button', class: 'shots-x', 'aria-label': `Убрать скриншот ${i + 1}`, on: { click: () => { URL.revokeObjectURL(sh.url); d.shots.splice(i, 1); renderShots(); } } }, '×'))));
       shotBtn.disabled = shotBusy || !Shots || d.shots.length >= (Shots ? Shots.MAX_COUNT : 0);
-      shotBtn.hidden = !Shots;
+      shotBtn.hidden = !Shots || shotsAllowed === false;
     };
+    if (Shots) Shots.policy().then((p) => { shotsAllowed = !!p.enabled; renderShots(); }, () => {});
     const addShots = async (files) => {
       if (!Shots || !files.length) return;
       const room = Shots.MAX_COUNT - d.shots.length;
@@ -748,6 +759,7 @@
         for (const f of files.slice(0, room)) {
           let r = null;
           try { r = await Shots.edit(f); } catch (e) { toast('Скриншот не открылся: ' + e.message, 'error'); }
+          if (r && S.draft !== d) { URL.revokeObjectURL(r.url); r = null; } // черновик уже сброшен (выход, отправка)
           if (r) { d.shots.push(r); haptic.note('success'); }
         }
       } finally {
@@ -1527,6 +1539,12 @@
   }
 
   function boot() {
+    // Файл, брошенный мимо, не открывается вместо мини-приложения
+    const blockFileDrop = (e) => {
+      if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) e.preventDefault();
+    };
+    window.addEventListener('dragover', blockFileDrop);
+    window.addEventListener('drop', blockFileDrop);
     if (tg) {
       try { tg.ready(); } catch (_) { /* ignore */ }
     }

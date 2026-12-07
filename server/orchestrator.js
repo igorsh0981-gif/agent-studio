@@ -5,7 +5,7 @@ const { AGENTS, byId, modelFor, costMicro } = require('./agents');
 const { now, uuid, json, monthKey, HttpError, fromMicro } = require('./util');
 const { getSetting } = require('./db');
 const { PIPELINE_RULES, NORMS } = require('./norms');
-const { parseImages, createImageStore } = require('./images');
+const { parseImages, createImageStore, getPolicy, imageTokens } = require('./images');
 
 const MAX_ROUNDS = { quick: 1, standard: 2, full: 3 }; // всего попыток на шаг
 const OUT_EST = { jarvis: 3000, ba: 6000, sa: 11000, arch: 6000, dev: 11000, ui: 9000, qa: 7000, cr: 5000, doc: 5000 };
@@ -159,8 +159,10 @@ function createOrchestrator({ db, events, skills, log }) {
     if (e instanceof HttpError || (e && e.expose)) return e.message;
     return 'внутренняя ошибка сервера';
   }
-  function requirePlanningBudget(userId, runId) {
-    if (budgetLeftMicro(userId, runId) < PLAN_RESERVE_MICRO) {
+  function requirePlanningBudget(userId, runId, imgTokens) {
+    // планирование читает и скриншоты: их токены (по цене opus) добавляются к резерву
+    const extra = Math.ceil((imgTokens == null ? (runId ? imageStore.tokens(runId) : 0) : imgTokens) * config.prices.opus.in);
+    if (budgetLeftMicro(userId, runId) < PLAN_RESERVE_MICRO + extra) {
       throw new HttpError(402, 'budget_exceeded', 'Бюджет месяца исчерпан или занят активными прогонами — обратитесь к администратору');
     }
   }
@@ -683,9 +685,9 @@ function createOrchestrator({ db, events, skills, log }) {
       agents = [body.agent];
     }
     // Скриншоты: формат и размеры проверяются до слотов и бюджета, метаданные вырезаются
-    const images = parseImages(body.images);
+    const images = parseImages(body.images, getPolicy(db));
     requireRunSlot(user.id);
-    requirePlanningBudget(user.id);
+    requirePlanningBudget(user.id, null, images.reduce((t, im) => t + imageTokens(im.width, im.height), 0));
     // Клиент маскирует до отправки; всё, что он пропустил, маскируем здесь, до записи в БД
     const task = llm.serverMask(rawTask).text;
     const id = uuid();

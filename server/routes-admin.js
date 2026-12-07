@@ -2,6 +2,7 @@
 const config = require('./config');
 const { sendError, now, uuid, sha256, randomToken, monthKey, toMicro, fromMicro, MICRO } = require('./util');
 const { getSetting, setSetting } = require('./db');
+const { getPolicy } = require('./images');
 const { byId } = require('./agents');
 
 async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }) {
@@ -148,10 +149,15 @@ async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }
     return { ok: true, version };
   });
 
-  app.get('/api/admin/settings', { preHandler: pre }, async () => ({
-    globalMonthlyBudgetUsd: usdOrNull(settingMicro('globalMonthlyBudgetMicro', null)),
-    defaultUserBudgetUsd: fromMicro(settingMicro('defaultUserBudgetMicro', config.limits.defaultUserBudgetUsd * MICRO)),
-  }));
+  app.get('/api/admin/settings', { preHandler: pre }, async () => {
+    const sp = getPolicy(db);
+    return {
+      globalMonthlyBudgetUsd: usdOrNull(settingMicro('globalMonthlyBudgetMicro', null)),
+      defaultUserBudgetUsd: fromMicro(settingMicro('defaultUserBudgetMicro', config.limits.defaultUserBudgetUsd * MICRO)),
+      screenshotsEnabled: sp.enabled,
+      screenshotsRequireOcr: sp.requireOcr,
+    };
+  });
 
   app.put('/api/admin/settings', { preHandler: preStep }, async (request, reply) => {
     const b = request.body || {};
@@ -162,10 +168,16 @@ async function adminRoutes(app, { db, auth, skills, audit, onRevoke = () => {} }
     if (d === null || !Number.isFinite(d) || d < 0 || d * MICRO > MAX_BUDGET_MICRO) return sendError(reply, 400, 'validation', 'Бюджет по умолчанию — число от 0 до 100000');
     const gm = g === null ? null : toMicro(g);
     const dm = toMicro(d);
+    for (const k of ['screenshotsEnabled', 'screenshotsRequireOcr']) {
+      if (b[k] !== undefined && typeof b[k] !== 'boolean') return sendError(reply, 400, 'validation', 'Настройки скриншотов — да или нет');
+    }
+    const cur = getPolicy(db);
+    const sp = { enabled: b.screenshotsEnabled ?? cur.enabled, requireOcr: b.screenshotsRequireOcr ?? cur.requireOcr };
     setSetting(db, 'globalMonthlyBudgetMicro', gm);
     setSetting(db, 'defaultUserBudgetMicro', dm);
-    audit(request.user.id, 'admin.settings_updated', null, { globalMonthlyBudgetUsd: usdOrNull(gm), defaultUserBudgetUsd: fromMicro(dm) }, request.clientIp);
-    return { globalMonthlyBudgetUsd: usdOrNull(gm), defaultUserBudgetUsd: fromMicro(dm) };
+    setSetting(db, 'screenshotsPolicy', sp);
+    audit(request.user.id, 'admin.settings_updated', null, { globalMonthlyBudgetUsd: usdOrNull(gm), defaultUserBudgetUsd: fromMicro(dm), screenshots: sp }, request.clientIp);
+    return { globalMonthlyBudgetUsd: usdOrNull(gm), defaultUserBudgetUsd: fromMicro(dm), screenshotsEnabled: sp.enabled, screenshotsRequireOcr: sp.requireOcr };
   });
 }
 

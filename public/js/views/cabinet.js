@@ -335,13 +335,18 @@ async function tabSettings() {
   const r = await get('/api/admin/settings');
   if (!alive || tab !== 'settings') return;
   setHtml(body(), html`<div class="card narrow">
-    <div class="card-h"><h2>Настройки бюджета</h2></div>
+    <div class="card-h"><h2>Настройки</h2></div>
     <form class="form" id="set-form" novalidate>
       <label class="fld"><span class="fld-l">Общий месячный бюджет студии, $</span>
         <input class="inp" type="number" name="global" min="0" step="1" inputmode="decimal" value="${r.globalMonthlyBudgetUsd ?? ''}" placeholder="без ограничения" aria-describedby="g-h"></label>
       <p class="fld-h" id="g-h">Пусто — общий лимит студии не задан (действуют только личные бюджеты).</p>
       <label class="fld"><span class="fld-l">Бюджет нового пользователя по умолчанию, $ / мес</span>
         <input class="inp" type="number" name="def" min="0" step="1" inputmode="decimal" value="${r.defaultUserBudgetUsd ?? ''}" required></label>
+      <fieldset class="fld" style="border:0;padding:0;margin:0"><legend class="fld-l">Скриншоты к задачам</legend>
+        <label class="tgl"><input type="checkbox" name="shots" ${r.screenshotsEnabled ? 'checked' : ''}><span>Разрешить прикреплять скриншоты</span></label>
+        <label class="tgl"><input type="checkbox" name="shotsOcr" ${r.screenshotsRequireOcr ? 'checked' : ''}><span>Только после автопоиска персональных данных</span></label>
+        <p class="fld-h">Скриншот закрашивается на устройстве пользователя, сервер проверить закраску не может. Без автопоиска (старые телефоны, сбой распознавания) пользователь закрашивает всё сам — снимите вторую галочку, только если это допустимо.</p>
+      </fieldset>
       <p class="form-err" role="alert" aria-live="assertive"></p>
       <div class="m-actions"><button type="submit" class="btn primary">Сохранить</button></div>
     </form></div>`);
@@ -355,7 +360,7 @@ async function saveSettings(form) {
   const btn = form.querySelector('button[type="submit"]');
   btn.disabled = true;
   try {
-    await put('/api/admin/settings', { globalMonthlyBudgetUsd: g, defaultUserBudgetUsd: d });
+    await put('/api/admin/settings', { globalMonthlyBudgetUsd: g, defaultUserBudgetUsd: d, screenshotsEnabled: form.shots.checked, screenshotsRequireOcr: form.shotsOcr.checked });
     toast('Настройки сохранены.', 'ok');
     Sound.play('accept');
   } catch (e) { err.textContent = e.message; Sound.play('error'); }

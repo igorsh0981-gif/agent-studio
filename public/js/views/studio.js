@@ -37,6 +37,7 @@ const S = {
   prevStatus: new Map(),
   shots: [],        // закрашенные скриншоты к задаче: { mediaType, data, width, height, url, redaction }
   shotBusy: false,
+  shotsAllowed: null, // политика администратора: false — кнопка скрепки скрыта
 };
 
 let root = null;
@@ -94,6 +95,9 @@ export function mountStudio(r, params, c) {
   renderDock(true);
   renderAll();
   update(params);
+  if (window.Shots && !isViewer()) {
+    window.Shots.policy().then((p) => { S.shotsAllowed = !!p.enabled; if (root) renderDock(false); }, () => {});
+  }
   return { unmount, update };
 }
 
@@ -481,7 +485,7 @@ function renderDock(first) {
   ta.disabled = viewer || S.sending;
   dock.querySelector('#send-btn').disabled = viewer || S.sending || S.shotBusy;
   const shotBtn = dock.querySelector('#shot-btn');
-  shotBtn.hidden = viewer || !window.Shots;
+  shotBtn.hidden = viewer || !window.Shots || S.shotsAllowed === false;
   shotBtn.disabled = S.sending || S.shotBusy || S.shots.length >= (window.Shots ? window.Shots.MAX_COUNT : 0);
   renderShots();
   const hint = dock.querySelector('#dock-hint');
@@ -549,6 +553,12 @@ function clearShots() {
   S.shots.forEach((sh) => URL.revokeObjectURL(sh.url));
   S.shots = [];
 }
+/** Выход или истёкшая сессия: закрыть редактор и забыть прикреплённые скриншоты (общий компьютер). */
+export function forgetShots() {
+  if (window.Shots) window.Shots.closeAll();
+  clearShots();
+  if (root) renderDock(false);
+}
 function onPaste(e) {
   if (!e.target.closest('#dock-form') || !window.Shots) return;
   const files = window.Shots.filesFromClipboard(e);
@@ -556,21 +566,27 @@ function onPaste(e) {
   e.preventDefault();
   addShots(files);
 }
+// Файл можно бросить в любое место студии — он попадёт в поле задачи (подсвечивается).
+function hasFiles(e) { return !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')); }
 function onDragOver(e) {
-  const f = e.target.closest && e.target.closest('#dock');
-  if (!f || !window.Shots || isViewer() || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
-  e.preventDefault();
+  if (!hasFiles(e)) return;
+  e.preventDefault(); // иначе браузер откроет файл вместо студии
+  const f = root && root.querySelector('#dock');
+  if (!f || !window.Shots || isViewer() || S.sending || S.shotsAllowed === false) { e.dataTransfer.dropEffect = 'none'; return; }
+  e.dataTransfer.dropEffect = 'copy';
   f.classList.add('shots-drop');
 }
 function onDragLeave(e) {
-  const f = e.target.closest && e.target.closest('#dock');
-  if (f && !f.contains(e.relatedTarget)) f.classList.remove('shots-drop');
+  const app = root && root.querySelector('#studio');
+  const f = root && root.querySelector('#dock');
+  if (f && app && !app.contains(e.relatedTarget)) f.classList.remove('shots-drop');
 }
 function onDrop(e) {
-  const f = e.target.closest && e.target.closest('#dock');
-  if (!f || !window.Shots) return;
+  if (!hasFiles(e)) return;
   e.preventDefault();
-  f.classList.remove('shots-drop');
+  const f = root && root.querySelector('#dock');
+  if (f) f.classList.remove('shots-drop');
+  if (!f || !window.Shots || isViewer() || S.sending || S.shotsAllowed === false) return;
   const files = window.Shots.filesFromDrop(e);
   if (files.length) addShots(files);
   else toast('Перетащите изображение (PNG, JPEG).', 'warn');

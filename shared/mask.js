@@ -462,6 +462,13 @@
     var n = digits.length;
     var multi = j > i;
     if (n === 20) {
+      // две карты подряд через пробел («8600 1234 5678 9012 8600 …») — это не счёт 4-4-4-4-4:
+      // если первые четыре группы — карта, отдаём их карте, остаток разберётся следующим шагом
+      if (multi && j - i >= 4 && groups[i].d.length === 4 && groups[i + 1].d.length === 4
+        && groups[i + 2].d.length === 4 && groups[i + 3].d.length === 4) {
+        var d16 = digits.slice(0, 16);
+        if (/^(?:8600|5614|6262|9860)/.test(d16) || (/^(?:4|5[1-5])/.test(d16) && luhn(d16))) return null;
+      }
       // счёт: подряд или группами (первая группа не короче 4 цифр — не сумма и не телефон)
       return !multi || groups[i].d.length >= 4 ? 'СЧЁТ' : null;
     }
@@ -1005,7 +1012,8 @@
   function spans(text) {
     var src = text == null ? '' : String(text);
     if (!src) return [];
-    var r = mask(src, newState());
+    var st = newState();
+    var r = mask(src, st);
     if (!r.found.length) return [];
     var whole = [{ start: 0, end: src.length, type: r.found[0].type }];
     if (src.length > SPANS_MAX_LEN) return whole;
@@ -1027,15 +1035,28 @@
     parts.push(lit + out.slice(last));
     var tokens = (parts.length - 1) / 2;
     if (!tokens || tokens > SPANS_MAX_TOKENS) return whole;
-    var pattern = '^' + escRe(parts[0]);
-    for (var k = 1; k < parts.length; k += 2) pattern += '([\\s\\S]+?)' + escRe(parts[k + 1]);
-    var mm = new RegExp(pattern + '$').exec(src);
+    // Значение восстанавливаемого токена известно точно (state.map) — ищем его самого, без догадок.
+    // Для CVV и секретов значение не хранится: группа подбирается и затем проверяется маскированием.
+    var exact = '^' + escRe(parts[0]);
+    for (var k = 1; k < parts.length; k += 2) {
+      var tok = parts[k];
+      exact += (hasOwn(st.map, tok) ? '(' + escRe(String(st.map[tok])) + ')' : '([\\s\\S]+?)') + escRe(parts[k + 1]);
+    }
+    var mm = new RegExp(exact + '$').exec(src);
     if (!mm) return whole;
     var res = [];
     var pos = parts[0].length;
     for (var g = 1; g <= tokens; g++) {
       var val = mm[g];
-      res.push({ start: pos, end: pos + val.length, type: typeOf[parts[2 * g - 1]] });
+      var t = parts[2 * g - 1];
+      var type = typeOf[t];
+      if (!hasOwn(st.map, t)) { // проверка подобранной группы: она сама по себе должна маскироваться тем же типом
+        var chk = mask(val, newState());
+        var okType = false;
+        for (var c = 0; c < chk.found.length; c++) if (chk.found[c].type === type) okType = true;
+        if (!okType) return whole;
+      }
+      res.push({ start: pos, end: pos + val.length, type: type });
       pos += val.length + parts[2 * g].length;
     }
     return res;
