@@ -417,7 +417,14 @@ export class RunSession {
     }
     return html`<div class="msg me"><span class="msgav av user" style="--c:var(--txt3)" aria-hidden="true">${initials(name)}</span>
       <div class="mb"><div class="mh"><span class="mn" style="color:var(--txt2)">${name}</span><span class="mt">${fmtTime(it.ts)}</span></div>
-      <div class="bub">${this.md(it.text)}</div>${chip}</div></div>`;
+      <div class="bub">${this.md(it.text)}</div>${this.shotThumbs(it)}${chip}</div></div>`;
+  }
+
+  shotThumbs(it) {
+    const imgs = !it.isFeedback && this.run && Array.isArray(this.run.images) ? this.run.images : [];
+    if (!imgs.length) return html``;
+    const base = `/api/runs/${encodeURIComponent(this.id)}/images/`;
+    return html`<div class="shots-thumbs" aria-label="Скриншоты к задаче">${imgs.map((im) => html`<a class="shots-thumb" href="${base + im.idx}" target="_blank" rel="noopener" title="Скриншот ${im.idx} — данные закрашены"><img src="${base + im.idx}" alt="Скриншот ${im.idx}, данные закрашены" loading="lazy" width="64" height="64"></a>`)}</div>`;
   }
 
   rLog(it) {

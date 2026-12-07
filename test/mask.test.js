@@ -96,7 +96,7 @@ describe('API и окружение', () => {
     vm.createContext(sandbox);
     vm.runInContext(src, sandbox);
     assert.equal(typeof sandbox.Mask, 'object');
-    assert.deepEqual(Object.keys(sandbox.Mask).sort(), ['PROTECT_SOURCE', 'TYPES', 'mask', 'newState', 'summarize', 'unmask']);
+    assert.deepEqual(Object.keys(sandbox.Mask).sort(), ['PROTECT_SOURCE', 'TYPES', 'mask', 'newState', 'spans', 'summarize', 'unmask']);
     assert.equal(sandbox.Mask.mask('Карта ' + CARD.uzcard).text, 'Карта [КАРТА-1]');
   });
 
@@ -650,5 +650,31 @@ describe('Проверка исправлений (N10, N11)', () => {
 
   test('годы, порты, названия экранов, города и «документ на … сум» — без масок', () => {
     assertUnchanged('Годы 2021 2022 2023 2024; Порты 3000 4000 5000 6000; История Переводов; Лимиты Депозитов; Реестр Кредитов Банка; Город Саратов; Kasparov Chess; Документ на 1234567 сум');
+  });
+});
+
+describe('spans — где в тексте персональные данные (для скриншотов)', () => {
+  const M = require('../shared/mask.js');
+  const cut = (t) => M.spans(t).map((s) => [s.type, t.slice(s.start, s.end)]);
+  test('карта, телефон, e-mail и ФИО — точные диапазоны', () => {
+    assert.deepEqual(cut('Перевод на карту 8600 1234 5678 9012 выполнен'), [['КАРТА', '8600 1234 5678 9012']]);
+    assert.deepEqual(cut('Тел +998 90 123 45 67, email a.karimov@mail.uz'), [['ТЕЛЕФОН', '+998 90 123 45 67'], ['EMAIL', 'a.karimov@mail.uz']]);
+    assert.deepEqual(cut('Получатель: Каримов Азиз Рустамович'), [['ФИО', 'Каримов Азиз Рустамович']]);
+  });
+  test('нет персональных данных — пусто; суммы не закрашиваются', () => {
+    assert.deepEqual(M.spans('Баланс 1 250 000 сум'), []);
+    assert.deepEqual(M.spans(''), []);
+    assert.deepEqual(M.spans(null), []);
+  });
+  test('уже стоящие токены не считаются; несколько значений подряд покрыты целиком', () => {
+    assert.deepEqual(cut('Уже [КАРТА-1] и новая 8600 1234 5678 9012'), [['КАРТА', '8600 1234 5678 9012']]);
+    const t = 'Каримов Азиз +998901234567';
+    const covered = new Set();
+    for (const s of M.spans(t)) for (let i = s.start; i < s.end; i++) covered.add(i);
+    for (const i of [0, 3, 8, 11, 13, 25]) assert.ok(covered.has(i), `символ ${i} «${t[i]}» закрыт`);
+  });
+  test('слишком длинная строка — закрывается целиком (лучше лишнее, чем пропуск)', () => {
+    const t = 'x'.repeat(700) + ' 8600 1234 5678 9012';
+    assert.deepEqual(M.spans(t), [{ start: 0, end: t.length, type: 'КАРТА' }]);
   });
 });

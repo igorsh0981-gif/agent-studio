@@ -15,6 +15,7 @@
  *   mask(text, state?)   → { text, state, found: [{ type, token, label }] }   (state изменяется на месте и возвращается)
  *   unmask(text, state)  → текст с реальными значениями; неизвестные токены остаются как есть
  *   summarize(found)     → «Замаскировано: 2 номера карты, 1 телефон» | ""
+ *   spans(text)          → [{ start, end, type }] — где в тексте чувствительные значения (для скриншотов)
  *   TYPES                → справочник типов: { 'КАРТА': { label, forms, restorable, numbered }, ... }
  */
 (function (root, factory) {
@@ -991,6 +992,55 @@
     return unmaskDepth(s, state, 0);
   }
 
+  // ---------------------------------------------------------------------------
+  // spans(text) — где в исходном тексте стоят чувствительные значения.
+  // Нужен для скриншотов: распознанный текст строки → диапазоны → прямоугольники слов.
+  // Маскирование заменяет значения токенами и не трогает остальной текст, поэтому выход
+  // раскладывается на «литерал, токен, литерал…» и сопоставляется с исходником.
+  // Если сопоставить не удалось — вся строка считается чувствительной (лучше закрасить лишнее).
+  // ---------------------------------------------------------------------------
+  var SPANS_MAX_LEN = 600;
+  var SPANS_MAX_TOKENS = 8;
+  function escRe(x) { return x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'); }
+  function spans(text) {
+    var src = text == null ? '' : String(text);
+    if (!src) return [];
+    var r = mask(src, newState());
+    if (!r.found.length) return [];
+    var whole = [{ start: 0, end: src.length, type: r.found[0].type }];
+    if (src.length > SPANS_MAX_LEN) return whole;
+    var typeOf = {};
+    for (var i = 0; i < r.found.length; i++) typeOf[r.found[i].token] = r.found[i].type;
+    var parts = []; // чередование: литерал, токен, литерал, …, литерал
+    var lit = '';
+    var out = r.text;
+    var re = /\[[^\[\]\s]{1,40}\]/g;
+    var last = 0;
+    var m;
+    while ((m = re.exec(out))) {
+      if (!hasOwn(typeOf, m[0])) continue;
+      lit += out.slice(last, m.index);
+      parts.push(lit, m[0]);
+      lit = '';
+      last = m.index + m[0].length;
+    }
+    parts.push(lit + out.slice(last));
+    var tokens = (parts.length - 1) / 2;
+    if (!tokens || tokens > SPANS_MAX_TOKENS) return whole;
+    var pattern = '^' + escRe(parts[0]);
+    for (var k = 1; k < parts.length; k += 2) pattern += '([\\s\\S]+?)' + escRe(parts[k + 1]);
+    var mm = new RegExp(pattern + '$').exec(src);
+    if (!mm) return whole;
+    var res = [];
+    var pos = parts[0].length;
+    for (var g = 1; g <= tokens; g++) {
+      var val = mm[g];
+      res.push({ start: pos, end: pos + val.length, type: typeOf[parts[2 * g - 1]] });
+      pos += val.length + parts[2 * g].length;
+    }
+    return res;
+  }
+
   function plural(n, forms) {
     var a = Math.abs(n) % 100;
     var b = a % 10;
@@ -1026,6 +1076,7 @@
     unmask: unmask,
     newState: newState,
     summarize: summarize,
+    spans: spans,
     TYPES: TYPES,
     // шаблон «уже замаскированного» (токены, [CVV], служебные символы) — для второго слоя на сервере
     PROTECT_SOURCE: PROTECT_RE.source

@@ -35,6 +35,8 @@ const S = {
   railOpen: false,
   sending: false,
   prevStatus: new Map(),
+  shots: [],        // закрашенные скриншоты к задаче: { mediaType, data, width, height, url, redaction }
+  shotBusy: false,
 };
 
 let root = null;
@@ -68,6 +70,10 @@ export function mountStudio(r, params, c) {
   app.addEventListener('input', onInput);
   app.addEventListener('keydown', onKeydown);
   app.addEventListener('change', onChange);
+  app.addEventListener('paste', onPaste);
+  app.addEventListener('dragover', onDragOver);
+  app.addEventListener('dragleave', onDragLeave);
+  app.addEventListener('drop', onDrop);
   unsubs = [
     subscribe((w) => {
       if (w === 'theme') { renderAll(); S.session && S.session.renderAll(); if (!S.session) renderChatEmpty(); }
@@ -460,9 +466,12 @@ function renderDock(first) {
       <div class="dock-sel" id="dock-sel"></div>
       <form class="dockin" id="dock-form" novalidate>
         <label class="sr-only" for="dock-input">Задача для команды</label>
+        <button type="button" class="shots-attach" id="shot-btn" data-action="shot-attach" aria-label="Прикрепить скриншот" title="Прикрепить скриншот (можно вставить Ctrl+V или перетащить)">📎</button>
+        <input type="file" id="shot-input" accept="image/png,image/jpeg,image/webp,image/*" multiple hidden>
         <textarea class="dock-ta" id="dock-input" rows="1" maxlength="20000" aria-describedby="dock-hint"></textarea>
         <button type="submit" class="send" id="send-btn" aria-label="Отправить задачу">➤</button>
       </form>
+      <div class="shots-thumbs" id="dock-shots" aria-label="Прикреплённые скриншоты"></div>
       <div class="mask-preview" id="mask-preview" aria-live="polite"></div>
       <div class="hint" id="dock-hint"></div>`);
   }
@@ -470,9 +479,13 @@ function renderDock(first) {
   const ta = dock.querySelector('#dock-input');
   ta.placeholder = viewer ? 'Роль «наблюдатель» не может запускать прогоны' : th.dock;
   ta.disabled = viewer || S.sending;
-  dock.querySelector('#send-btn').disabled = viewer || S.sending;
+  dock.querySelector('#send-btn').disabled = viewer || S.sending || S.shotBusy;
+  const shotBtn = dock.querySelector('#shot-btn');
+  shotBtn.hidden = viewer || !window.Shots;
+  shotBtn.disabled = S.sending || S.shotBusy || S.shots.length >= (window.Shots ? window.Shots.MAX_COUNT : 0);
+  renderShots();
   const hint = dock.querySelector('#dock-hint');
-  setHtml(hint, html`<span>${th.hint}</span><span class="hint-mask">🔒 Номера карт, телефоны, ПИНФЛ, паспорта, счета, email и секреты маскируются до отправки</span>`);
+  setHtml(hint, html`<span>${th.hint}</span><span class="hint-mask">🔒 Номера карт, телефоны, ПИНФЛ, паспорта, счета, email и секреты маскируются до отправки; на скриншотах они закрашиваются на вашем устройстве</span>`);
   const opts = dock.querySelector('#dock-opts');
   if (viewer) { setHtml(opts, html``); setHtml(dock.querySelector('#dock-sel'), html``); return; }
   const seg = (name, cur, map) => html`<div class="seg" role="radiogroup" aria-label="${name}"><span class="sel-label">${name}</span>${Object.entries(map).map(([k, l]) => html`<button type="button" role="radio" class="seg-btn ${cur === k ? 'on' : ''}" aria-checked="${cur === k ? 'true' : 'false'}" data-action="opt" data-opt="${name}" data-v="${k}">${l}</button>`)}</div>`;
@@ -506,6 +519,63 @@ const updateMaskPreview = debounce(() => {
     <p class="fld-h">Список виден только вам. На сервер уйдут токены вместо значений.</p></details>`);
 }, 250);
 
+// ── Скриншоты ────────────────────────────────────────────────────────────────
+function renderShots() {
+  const box = root && root.querySelector('#dock-shots');
+  if (!box) return;
+  setHtml(box, html`${S.shots.map((sh, i) => html`<div class="shots-thumb"><img src="${sh.url}" alt="Скриншот ${i + 1}, данные закрашены">
+    <button type="button" class="shots-x" data-action="shot-remove" data-i="${i}" aria-label="Убрать скриншот ${i + 1}">×</button></div>`)}`);
+}
+async function addShots(files) {
+  if (!window.Shots || isViewer() || S.sending) return;
+  const room = window.Shots.MAX_COUNT - S.shots.length;
+  if (room <= 0) { toast(`К задаче можно приложить не больше ${window.Shots.MAX_COUNT} скриншотов.`, 'warn'); return; }
+  if (files.length > room) toast(`Возьму первые ${room} — больше ${window.Shots.MAX_COUNT} скриншотов приложить нельзя.`, 'warn');
+  S.shotBusy = true;
+  renderDock(false);
+  try {
+    for (const f of files.slice(0, room)) {
+      let r = null;
+      try { r = await window.Shots.edit(f); } catch (e) { toast('Скриншот не открылся: ' + e.message, 'error'); }
+      if (!root) { if (r) URL.revokeObjectURL(r.url); return; }
+      if (r) S.shots.push(r);
+    }
+  } finally {
+    S.shotBusy = false;
+    if (root) renderDock(false);
+  }
+}
+function clearShots() {
+  S.shots.forEach((sh) => URL.revokeObjectURL(sh.url));
+  S.shots = [];
+}
+function onPaste(e) {
+  if (!e.target.closest('#dock-form') || !window.Shots) return;
+  const files = window.Shots.filesFromClipboard(e);
+  if (!files.length) return;
+  e.preventDefault();
+  addShots(files);
+}
+function onDragOver(e) {
+  const f = e.target.closest && e.target.closest('#dock');
+  if (!f || !window.Shots || isViewer() || !e.dataTransfer || !Array.from(e.dataTransfer.types || []).includes('Files')) return;
+  e.preventDefault();
+  f.classList.add('shots-drop');
+}
+function onDragLeave(e) {
+  const f = e.target.closest && e.target.closest('#dock');
+  if (f && !f.contains(e.relatedTarget)) f.classList.remove('shots-drop');
+}
+function onDrop(e) {
+  const f = e.target.closest && e.target.closest('#dock');
+  if (!f || !window.Shots) return;
+  e.preventDefault();
+  f.classList.remove('shots-drop');
+  const files = window.Shots.filesFromDrop(e);
+  if (files.length) addShots(files);
+  else toast('Перетащите изображение (PNG, JPEG).', 'warn');
+}
+
 async function send() {
   if (S.sending || isViewer()) return;
   const ta = root.querySelector('#dock-input');
@@ -517,7 +587,9 @@ async function send() {
   let r;
   try { r = maskText(text); } catch (e) { toast('Ошибка маскирования: ' + e.message, 'error'); return; }
   savePending(r.state);
+  if (S.shotBusy) { toast('Дождитесь, пока скриншот будет закрашен и прикреплён.', 'warn'); return; }
   const body = { task: r.text, mode: S.mode, depth: S.depth, visibility: S.visibility };
+  if (S.shots.length) body.images = S.shots.map((sh) => ({ mediaType: sh.mediaType, data: sh.data, redaction: sh.redaction }));
   if (S.mode === 'manual') body.agents = Array.from(S.picked);
   if (S.mode === 'single') body.agent = S.single;
   S.sending = true;
@@ -530,6 +602,7 @@ async function send() {
     foundByRun.set(run.id, { items: r.found, summary: r.summary, userId: store.user?.id });
     ta.value = '';
     ta.style.height = 'auto';
+    clearShots();
     setHtml(root.querySelector('#mask-preview'), html``);
     ctx.go('#run=' + run.id);
   } catch (e) {
@@ -548,6 +621,17 @@ function onClick(e) {
   const a = b.dataset.action;
   const ses = S.session;
   switch (a) {
+    case 'shot-attach': {
+      const inp = root.querySelector('#shot-input');
+      if (inp) inp.click();
+      break;
+    }
+    case 'shot-remove': {
+      const i = Number(b.dataset.i);
+      const sh = S.shots[i];
+      if (sh) { URL.revokeObjectURL(sh.url); S.shots.splice(i, 1); renderDock(false); root.querySelector('#dock-input')?.focus(); }
+      break;
+    }
     case 'focus': {
       const id = b.dataset.id;
       if (id !== S.focus) Sound.play(id === 'all' ? 'team' : 'switch');
@@ -636,6 +720,11 @@ function onClick(e) {
 
 function onChange(e) {
   if (e.target.matches('[data-action="masked"]')) setShowMasked(e.target.checked);
+  if (e.target.id === 'shot-input') {
+    const files = Array.from(e.target.files || []).filter((f) => window.Shots && window.Shots.isImage(f));
+    e.target.value = '';
+    if (files.length) addShots(files);
+  }
 }
 
 function onSubmit(e) {

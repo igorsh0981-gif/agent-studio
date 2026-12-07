@@ -5,6 +5,7 @@ const { AGENTS, byId, modelFor, costMicro } = require('./agents');
 const { now, uuid, json, monthKey, HttpError, fromMicro } = require('./util');
 const { getSetting } = require('./db');
 const { PIPELINE_RULES, NORMS } = require('./norms');
+const { parseImages, createImageStore } = require('./images');
 
 const MAX_ROUNDS = { quick: 1, standard: 2, full: 3 }; // всего попыток на шаг
 const OUT_EST = { jarvis: 3000, ba: 6000, sa: 11000, arch: 6000, dev: 11000, ui: 9000, qa: 7000, cr: 5000, doc: 5000 };
@@ -58,6 +59,17 @@ const REVIEW_TOOL = {
 };
 
 function createOrchestrator({ db, events, skills, log }) {
+  const imageStore = createImageStore(db);
+  // Скриншоты получают все агенты, кроме ревьюера кода; приёмка шага и итог — без них
+  const IMAGE_AGENTS_SKIP = new Set(['cr']);
+  const IMAGE_NOTE = 'К задаче приложены скриншоты. Персональные данные на них закрашены пользователем: закрашенное не восстанавливай и не додумывай, называй такие места «закрашено».';
+  /** Содержимое сообщения: скриншоты прогона (если есть и агенту они нужны) + текст. */
+  function withImages(runId, text, agentId) {
+    if (agentId && IMAGE_AGENTS_SKIP.has(agentId)) return text;
+    const imgs = imageStore.blocks(runId);
+    if (!imgs.length) return text;
+    return [...imgs, { type: 'text', text: `${IMAGE_NOTE}\n\n${text}` }];
+  }
   const live = new Map(); // runId → { stopping, controllers:Set, executing }
   const state = (runId) => { if (!live.has(runId)) live.set(runId, { stopping: false, controllers: new Set(), executing: false }); return live.get(runId); };
 
@@ -87,6 +99,7 @@ function createOrchestrator({ db, events, skills, log }) {
       owner: owner ? { id: owner.id, name: owner.name } : null,
       createdAt: r.created_at, updatedAt: r.updated_at, approvedAt: r.approved_at, approvedVia: r.approved_via,
       finishedAt: r.finished_at, error: r.error, legacy: !!r.legacy,
+      images: imageStore.list(r.id),
     };
     if (withPlan) out.plan = json(r.plan);
     return out;
@@ -179,12 +192,12 @@ function createOrchestrator({ db, events, skills, log }) {
   }
 
   /** Оценка стоимости плана в микродолларах (цена за 1 млн токенов = микродолларов за токен). */
-  function estimateMicro(plan, depth) {
+  function estimateMicro(plan, depth, imgTokens = 0) {
     const rounds4 = depth === 'quick' ? 4 : depth === 'standard' ? 5 : 6; // раунды × 4: 1; 1,25; 1,5
     let point4 = 0;
     for (const s of plan.steps) {
       const p = config.prices[byId[s.agent].tier];
-      const inTok = 14000 + 4000 * (s.dependsOn || []).length;
+      const inTok = 14000 + 4000 * (s.dependsOn || []).length + (IMAGE_AGENTS_SKIP.has(s.agent) ? 0 : imgTokens);
       const outTok = OUT_EST[s.agent] || 6000;
       point4 += Math.round(inTok * p.in + outTok * p.out) * rounds4;
       if (depth !== 'quick') point4 += Math.round(6000 * config.prices.opus.in + 600 * config.prices.opus.out) * rounds4;
@@ -194,8 +207,8 @@ function createOrchestrator({ db, events, skills, log }) {
     const toCents = (x) => Math.floor(x / cent + 0.5) * cent; // HALF_UP до цента
     return { lowMicro: toCents((point4 * 7) / 40), highMicro: toCents((point4 * 14) / 40) + cent };
   }
-  function estimate(plan, depth) {
-    const e = estimateMicro(plan, depth);
+  function estimate(plan, depth, imgTokens = 0) {
+    const e = estimateMicro(plan, depth, imgTokens);
     return { lowUsd: fromMicro(e.lowMicro), highUsd: fromMicro(e.highMicro), lowMicro: e.lowMicro, highMicro: e.highMicro };
   }
 
@@ -304,13 +317,13 @@ function createOrchestrator({ db, events, skills, log }) {
         st.controllers.add(ctrl);
         const r = await callLLM(run, null, {
           model: config.models.opus, system: jarvisSystem(), maxTokens: 4000,
-          messages: [{ role: 'user', content: user }],
+          messages: [{ role: 'user', content: withImages(runId, user) }],
           tools: [PLAN_TOOL], toolChoice: { type: 'tool', name: 'submit_plan' }, signal: ctrl.signal, log,
         }).finally(() => st.controllers.delete(ctrl));
         p = validatePlan(r.toolInput, run);
       }
       if (st.stopping) return;
-      const est = estimate(p, run.depth);
+      const est = estimate(p, run.depth, imageStore.tokens(runId));
       const title = (p.title || run.title).slice(0, 100);
       setRun(runId, { plan: JSON.stringify(p), estimate_low_micro: est.lowMicro, estimate_high_micro: est.highMicro, title, status: 'awaiting_approval' });
       events.emit(runId, 'plan.ready', { plan: p, estimate: { lowUsd: est.lowUsd, highUsd: est.highUsd }, title });
@@ -348,7 +361,7 @@ function createOrchestrator({ db, events, skills, log }) {
     const ids = new Set(steps.map((s) => s.id));
     for (const s of steps) s.dependsOn = s.dependsOn.filter((d) => ids.has(d));
     p.steps = steps;
-    const est = estimate(p, run.depth);
+    const est = estimate(p, run.depth, imageStore.tokens(runId));
     requireRunSlot(run.user_id, runId);
     const left = budgetLeftMicro(run.user_id, runId);
     if (est.highMicro > left) {
@@ -487,7 +500,7 @@ function createOrchestrator({ db, events, skills, log }) {
       try {
         r = await callLLM(run, stepId, {
           model: step.model, system: agentSystem(agent), maxTokens: agent.maxTokens,
-          messages: [{ role: 'user', content: userMsg }], signal: ctrl.signal, log,
+          messages: [{ role: 'user', content: withImages(runId, userMsg, agent.id) }], signal: ctrl.signal, log,
           onDelta: (t) => { pending += t; if (!timer) timer = setTimeout(flush, 150); },
         });
       } catch (e) {
@@ -669,15 +682,21 @@ function createOrchestrator({ db, events, skills, log }) {
       if (!byId[body.agent]) throw new HttpError(400, 'validation', 'Выберите агента');
       agents = [body.agent];
     }
+    // Скриншоты: формат и размеры проверяются до слотов и бюджета, метаданные вырезаются
+    const images = parseImages(body.images);
     requireRunSlot(user.id);
     requirePlanningBudget(user.id);
     // Клиент маскирует до отправки; всё, что он пропустил, маскируем здесь, до записи в БД
     const task = llm.serverMask(rawTask).text;
     const id = uuid();
     const title = task.split('\n')[0].slice(0, 80);
-    db.prepare(`INSERT INTO runs(id, user_id, title, task, mode, depth, agents, visibility, status, created_at, updated_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, user.id, title, task, mode, depth, agents ? JSON.stringify(agents) : null,
-      body.visibility === 'team' ? 'team' : 'private', 'planning', now(), now());
+    const ts = now();
+    db.transaction(() => {
+      db.prepare(`INSERT INTO runs(id, user_id, title, task, mode, depth, agents, visibility, status, created_at, updated_at)
+        VALUES (?,?,?,?,?,?,?,?,?,?,?)`).run(id, user.id, title, task, mode, depth, agents ? JSON.stringify(agents) : null,
+        body.visibility === 'team' ? 'team' : 'private', 'planning', ts, ts);
+      imageStore.save(id, images, ts);
+    })();
     events.emit(id, 'run.status', { status: 'planning' });
     setImmediate(() => plan(id).catch((e) => log.error({ err: e.message, runId: id }, 'plan crashed')));
     return q.run.get(id);
@@ -731,7 +750,7 @@ function createOrchestrator({ db, events, skills, log }) {
       for (const s of steps) if (!reset.has(s.plan_id) && json(s.depends_on, []).some((d) => reset.has(d))) { reset.add(s.plan_id); grew = true; }
     }
     // повтор шагов тоже стоит денег: нужна свободная сумма на их оценку
-    const again = estimateMicro({ steps: steps.filter((s) => reset.has(s.plan_id)).map((s) => ({ agent: s.agent, dependsOn: json(s.depends_on, []) })) }, run.depth);
+    const again = estimateMicro({ steps: steps.filter((s) => reset.has(s.plan_id)).map((s) => ({ agent: s.agent, dependsOn: json(s.depends_on, []) })) }, run.depth, imageStore.tokens(runId));
     requireRunSlot(run.user_id, runId);
     if (again.highMicro > budgetLeftMicro(run.user_id, runId)) {
       throw new HttpError(402, 'budget_exceeded', `Повтор шагов оценивается до $${fromMicro(again.highMicro).toFixed(2)} — это больше остатка бюджета месяца`);
@@ -758,7 +777,7 @@ function createOrchestrator({ db, events, skills, log }) {
     }
   }
 
-  return { create, approve, checkApproval, replan, reject, stop, rerun, resumeAll, publicRun, publicStep, budgetLeft, estimate, validatePlan };
+  return { create, approve, checkApproval, replan, reject, stop, rerun, resumeAll, publicRun, publicStep, budgetLeft, estimate, validatePlan, imageStore };
 }
 
 module.exports = { createOrchestrator, PLAN_TOOL, REVIEW_TOOL };

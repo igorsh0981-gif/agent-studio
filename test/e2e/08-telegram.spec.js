@@ -79,6 +79,43 @@ test.describe('Telegram Mini App', () => {
     expect(errors).toEqual([]);
   });
 
+  test('скриншот в Mini App: автозакраска на телефоне, в задачу уходит только закрашенная копия', async ({ page, browser }) => {
+    test.setTimeout(120_000);
+    const errors = watchConsole(page);
+    // экран с телефоном и картой
+    const ctx2 = await browser.newContext({ viewport: { width: 700, height: 260 } });
+    const p2 = await ctx2.newPage();
+    await p2.setContent('<body style="margin:0;background:#fff;font:28px Arial;padding:24px"><div>Телефон: +998 90 123 45 67</div><div style="margin-top:24px">Карта: 8600 1234 5678 9012</div></body>');
+    const png = await p2.screenshot({ type: 'png' });
+    await ctx2.close();
+
+    let runBody = null;
+    await page.route(TG_SCRIPT, (r) => r.fulfill({ contentType: 'application/javascript', body: stub('query_id=AAE&user=%7B%22id%22%3A42%7D&hash=x') }));
+    await page.route('**/api/tg/auth', (r) => r.fulfill({ json: { user: { id: 'u1', name: 'Тест Телеграм', role: 'member' }, csrf: 'csrf-tg' } }));
+    await page.route('**/api/agents', (r) => r.fulfill({ json: { agents: [] } }));
+    await page.route('**/api/runs', (r) => {
+      if (r.request().method() !== 'POST') return r.fulfill({ json: { runs: [] } });
+      runBody = r.request().postDataJSON();
+      return r.fulfill({ json: { run: { id: 'r9', title: 't', task: 't', status: 'planning', mode: 'auto', depth: 'standard', images: [] } } });
+    });
+    await page.route('**/api/runs/r9', (r) => r.fulfill({ json: { run: { id: 'r9', title: 't', task: 't', status: 'planning', mode: 'auto', depth: 'standard', images: [] }, steps: [], artifacts: [] } }));
+    await page.route('**/api/runs/r9/events', (r) => r.fulfill({ status: 200, headers: { 'content-type': 'text/event-stream' }, body: 'retry: 60000\n\nevent: sync\ndata: {}\n\n' }));
+    await page.goto('/tg/#new');
+    await page.locator('#task-text').fill('Проверь экран профиля: тексты и порядок полей');
+    await page.locator('input[type=file]').setInputFiles({ name: 'p.png', mimeType: 'image/png', buffer: png });
+    const dlg = page.getByRole('dialog', { name: 'Закрасьте персональные данные' });
+    await expect(dlg.locator('.shots-status')).toContainText('Закрашено автоматически', { timeout: 90_000 });
+    await dlg.getByLabel('Я проверил: персональных данных на скриншоте не осталось').check();
+    await dlg.getByRole('button', { name: 'Прикрепить' }).click();
+    await expect(page.locator('.shots-thumb')).toHaveCount(1);
+    await page.getByRole('button', { name: 'Отправить JARVIS' }).click();
+    await expect.poll(() => runBody).not.toBeNull();
+    expect(runBody.images).toHaveLength(1);
+    expect(runBody.images[0].redaction).toMatchObject({ ocr: 'ok', confirmed: true });
+    expect(runBody.images[0].redaction.auto).toBeGreaterThanOrEqual(2);
+    expect(errors).toEqual([]);
+  });
+
   test('CSP и защита от встраивания: / и /tg/', async ({ request }) => {
     const root = await request.get('/');
     expect(root.status()).toBe(200);
@@ -87,9 +124,11 @@ test.describe('Telegram Mini App', () => {
       expect(csp, d).toContain(d);
     }
     const scriptSrc = csp.split(';').map((x) => x.trim()).find((x) => x.startsWith('script-src'));
-    expect(scriptSrc).toBe("script-src 'self'"); // telegram.org разрешён только Mini App
-    expect(scriptSrc).not.toContain('unsafe-inline');
-    expect(scriptSrc).not.toContain('unsafe-eval');
+    // telegram.org разрешён только Mini App; 'wasm-unsafe-eval' — только компиляция WebAssembly (распознавание скриншотов)
+    expect(scriptSrc).toBe("script-src 'self' 'wasm-unsafe-eval'");
+    const tokens = scriptSrc.split(/\s+/);
+    expect(tokens).not.toContain("'unsafe-inline'");
+    expect(tokens).not.toContain("'unsafe-eval'");
     expect(root.headers()['x-frame-options']).toBe('DENY');
     expect(root.headers()['x-content-type-options']).toBe('nosniff');
 

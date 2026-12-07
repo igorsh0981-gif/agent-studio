@@ -221,6 +221,45 @@ test('скиллы: агентам уходят правила пайплайн�
   assert.equal(doc.model, require('../server/config').models.sonnet, 'DOC работает на sonnet');
 });
 
+test('скриншоты: хранятся с прогоном, уходят JARVIS и агентам (кроме ревьюера кода), учтены в оценке', async () => {
+  const { png } = require('./fixtures');
+  const image = { mediaType: 'image/png', data: png(600, 400).toString('base64'), redaction: { auto: 1, manual: 0, ocr: 'ok', confirmed: true } };
+  let r = await member.req('POST', '/api/runs', { task: 'Разбери экран со скриншота', mode: 'manual', agents: ['ba', 'cr'], depth: 'standard', images: [image] });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  const id = r.json.run.id;
+  assert.deepEqual(r.json.run.images, [{ idx: 1, mediaType: 'image/png', width: 600, height: 400, bytes: r.json.run.images[0].bytes }]);
+  r = await member.req('POST', '/api/runs', { task: 'Без подтверждения закраски', mode: 'auto', images: [{ ...image, redaction: { auto: 0 } }] });
+  assert.equal(r.status, 400);
+  await waitFor(async () => { const x = await member.req('GET', `/api/runs/${id}`); return x.json.run.status === 'awaiting_approval'; });
+  const plan = mockRequests.find((x) => /Ты — JARVIS, оркестратор/.test(x.system) && x.user.includes('Разбери экран со скриншота') && x.images === 1);
+  assert.ok(plan, 'план составлен по скриншоту');
+  // оценка учитывает скриншот у всех шагов, кроме ревьюера кода
+  const { orch } = app.studio;
+  const p = (await member.req('GET', `/api/runs/${id}`)).json.run.plan;
+  const tok = orch.imageStore.tokens(id);
+  assert.equal(tok, Math.ceil(600 * 400 / 750));
+  const BIG = 1_000_000; // цена мелкого скриншота теряется в округлении до цента — проверяем на заметном объёме
+  assert.ok(orch.estimate(p, 'standard', BIG).highMicro > orch.estimate(p, 'standard', 0).highMicro);
+  const crOnly = { steps: [{ agent: 'cr', dependsOn: [] }] };
+  assert.equal(orch.estimate(crOnly, 'standard', BIG).highMicro, orch.estimate(crOnly, 'standard', 0).highMicro);
+  expireStepup();
+  r = await member.req('POST', `/api/runs/${id}/approve`, { via: 'web', password: PASS });
+  assert.equal(r.status, 200, JSON.stringify(r.json));
+  await waitFor(async () => { const x = await member.req('GET', `/api/runs/${id}`); return ['done', 'failed'].includes(x.json.run.status); }, 30000);
+  const reqs = mockRequests.filter((x) => x.user.includes('Разбери экран со скриншота'));
+  const ba = reqs.filter((x) => /Бизнес-аналитик \(BA\)/.test(x.system));
+  const cr = reqs.filter((x) => /Ревьюер кода \(CR\)/.test(x.system));
+  assert.ok(ba.length && ba.every((x) => x.images === 1), 'BA видит скриншот');
+  assert.ok(cr.every((x) => x.images === 0), 'ревьюер кода — без скриншота');
+  const reviews = reqs.filter((x) => /принимаешь работу агента/.test(x.system));
+  assert.ok(reviews.every((x) => x.images === 0), 'приёмка — без скриншота');
+  // изображение отдаётся владельцу, чужому — нет
+  const img = await member.req('GET', `/api/runs/${id}/images/1`);
+  assert.equal(img.status, 200);
+  assert.equal(img.headers['content-type'], 'image/png');
+  assert.equal((await member.req('GET', `/api/runs/${id}/images/2`)).status, 404);
+});
+
 test('второй слой маскирования: телефон не ушёл в API, клиентский токен сохранён', async () => {
   const r = await member.req('GET', `/api/runs/${runId}/bundle`);
   const ba = r.json.artifacts.find((a) => a.key === 's1');

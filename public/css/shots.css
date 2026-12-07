@@ -1,0 +1,39 @@
+/* Редактор скриншотов (public/js/shots.js): общий для веб-студии и Mini App.
+   Цвета — из переменных темы, с запасными значениями. */
+.shots-overlay{position:fixed;inset:0;z-index:1000;display:flex;align-items:center;justify-content:center;
+  padding:12px;background:rgba(0,0,0,.62);backdrop-filter:blur(4px)}
+.shots-panel{display:flex;flex-direction:column;gap:10px;width:min(980px,100%);max-height:100%;overflow:auto;
+  padding:16px;border-radius:14px;background:var(--bg2,var(--card,#fff));color:var(--txt,var(--text,#1b2333));
+  border:1px solid var(--line2,rgba(20,30,55,.18));box-shadow:0 20px 60px rgba(0,0,0,.45);font-family:var(--ui,system-ui,sans-serif)}
+.shots-title{margin:0;font-size:17px;font-weight:600}
+.shots-status{margin:4px 0 0;font-size:13px;line-height:1.4;color:var(--txt2,var(--hint,#5a6678));min-height:1.4em}
+.shots-stage{display:flex;justify-content:center;align-items:flex-start;overflow:auto;max-height:62vh;
+  background:repeating-conic-gradient(rgba(127,127,127,.12) 0 25%,transparent 0 50%) 0 0/16px 16px;border-radius:8px}
+.shots-canvas{display:block;max-width:100%;max-height:62vh;width:auto;height:auto;cursor:crosshair;touch-action:none;
+  border-radius:6px;box-shadow:0 0 0 1px var(--line2,rgba(20,30,55,.18))}
+.shots-tools{display:flex;flex-wrap:wrap;align-items:center;gap:10px}
+.shots-help{font-size:12.5px;color:var(--txt2,var(--hint,#5a6678))}
+.shots-confirm{display:flex;align-items:flex-start;gap:8px;font-size:13.5px;line-height:1.35;cursor:pointer}
+.shots-confirm input{margin-top:2px;width:18px;height:18px;flex:none}
+.shots-foot{display:flex;justify-content:flex-end;gap:10px;flex-wrap:wrap}
+.shots-btn{min-height:44px;padding:0 16px;border-radius:10px;font:inherit;font-size:14px;cursor:pointer;
+  border:1px solid var(--line2,rgba(20,30,55,.18));background:transparent;color:inherit}
+.shots-btn.primary{background:var(--accent,#2f6fed);border-color:var(--accent,#2f6fed);color:var(--accent-text,#fff)}
+.shots-btn:disabled{opacity:.45;cursor:not-allowed}
+.shots-btn:focus-visible,.shots-confirm input:focus-visible{outline:2px solid var(--accent,#2f6fed);outline-offset:2px}
+/* миниатюры в поле задачи и в сообщении */
+.shots-thumbs{display:flex;flex-wrap:wrap;gap:8px;margin:6px 0 0}
+.shots-thumb{position:relative;width:64px;height:64px;border-radius:8px;overflow:hidden;
+  border:1px solid var(--line2,rgba(20,30,55,.18));background:#0003}
+.shots-thumb img{width:100%;height:100%;object-fit:cover;display:block}
+.shots-thumb .shots-x{position:absolute;top:2px;right:2px;width:24px;height:24px;border-radius:50%;border:0;
+  background:rgba(0,0,0,.7);color:#fff;font-size:14px;line-height:24px;cursor:pointer;padding:0}
+.shots-thumb .shots-x:focus-visible{outline:2px solid #fff}
+.shots-attach{flex:none;min-width:44px;min-height:44px;border-radius:10px;border:1px solid var(--line2,rgba(20,30,55,.18));
+  background:transparent;color:inherit;font-size:18px;cursor:pointer}
+.shots-attach:disabled{opacity:.4;cursor:not-allowed}
+.shots-drop{outline:2px dashed var(--accent,#2f6fed);outline-offset:3px}
+@media (max-width:560px){.shots-panel{padding:12px;border-radius:12px}.shots-stage,.shots-canvas{max-height:52vh}}
+@media (prefers-reduced-motion:reduce){.shots-overlay{backdrop-filter:none}}
+.dockin .shots-attach{border:0;min-width:36px;align-self:flex-end}
+.shots-row{margin-top:8px}

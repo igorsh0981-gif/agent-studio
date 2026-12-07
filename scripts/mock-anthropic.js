@@ -58,7 +58,8 @@ const server = http.createServer(async (req, res) => {
   for await (const c of req) raw += c;
   const body = JSON.parse(raw);
   calls++;
-  requests.push({ model: body.model, system: systemText(body), maxTokens: body.max_tokens });
+  const images = (body.messages || []).reduce((n, m) => n + (Array.isArray(m.content) ? m.content.filter((b) => b && b.type === 'image').length : 0), 0);
+  requests.push({ model: body.model, system: systemText(body), maxTokens: body.max_tokens, images, user: lastUserText(body).slice(0, 2000) });
   if (requests.length > 50) requests.shift();
   if (process.env.MOCK_FAIL_EVERY && calls % Number(process.env.MOCK_FAIL_EVERY) === 0) { res.writeHead(529); return res.end('{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'); }
   res.writeHead(200, { 'content-type': 'text/event-stream' });

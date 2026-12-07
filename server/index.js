@@ -25,7 +25,8 @@ function loadTelegram(log) {
 
 const CSP = [
   "default-src 'self'",
-  "script-src 'self'",
+  // wasm-unsafe-eval — только компиляция WebAssembly (распознавание текста на скриншотах), не eval JS
+  "script-src 'self' 'wasm-unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "font-src 'self' data:",
   "img-src 'self' data: blob:",
@@ -104,7 +105,7 @@ async function buildApp(opts = {}) {
       if (url.startsWith('/tg/') || url === '/tg') {
         // скрипт Telegram WebApp нужен только Mini App
         reply.header('Content-Security-Policy', CSP
-          .replace("script-src 'self'", "script-src 'self' https://telegram.org")
+          .replace("script-src 'self' 'wasm-unsafe-eval'", "script-src 'self' 'wasm-unsafe-eval' https://telegram.org")
           .replace("frame-ancestors 'none'", 'frame-ancestors https://web.telegram.org https://*.telegram.org'));
         reply.removeHeader('x-frame-options');
       } else {
@@ -145,6 +146,32 @@ async function buildApp(opts = {}) {
   };
   fileRoute('/shared/mask.js', path.join(ROOT, 'shared', 'mask.js'), 'application/javascript; charset=utf-8');
   fileRoute('/vendor/simplewebauthn-browser.js', path.join(ROOT, 'node_modules', '@simplewebauthn', 'browser', 'dist', 'bundle', 'index.umd.min.js'), 'application/javascript; charset=utf-8');
+  // Распознавание текста на скриншотах — в браузере; файлы библиотеки и языковые модели раздаём сами
+  // (без CDN): путь с версией, кэш на год. Только перечисленные файлы, потоком с диска.
+  const OCR_VER = require('tesseract.js/package.json').version;
+  const NM = path.join(ROOT, 'node_modules');
+  const OCR_FILES = {
+    'tesseract.min.js': [path.join(NM, 'tesseract.js', 'dist', 'tesseract.min.js'), 'application/javascript; charset=utf-8'],
+    'worker.min.js': [path.join(NM, 'tesseract.js', 'dist', 'worker.min.js'), 'application/javascript; charset=utf-8'],
+    'core/tesseract-core-lstm.wasm.js': [path.join(NM, 'tesseract.js-core', 'tesseract-core-lstm.wasm.js'), 'application/javascript; charset=utf-8'],
+    'core/tesseract-core-simd-lstm.wasm.js': [path.join(NM, 'tesseract.js-core', 'tesseract-core-simd-lstm.wasm.js'), 'application/javascript; charset=utf-8'],
+    'core/tesseract-core-relaxedsimd-lstm.wasm.js': [path.join(NM, 'tesseract.js-core', 'tesseract-core-relaxedsimd-lstm.wasm.js'), 'application/javascript; charset=utf-8'],
+    'lang/rus.traineddata.gz': [path.join(NM, '@tesseract.js-data', 'rus', '4.0.0_best_int', 'rus.traineddata.gz'), 'application/octet-stream'],
+    'lang/uzb.traineddata.gz': [path.join(NM, '@tesseract.js-data', 'uzb', '4.0.0_best_int', 'uzb.traineddata.gz'), 'application/octet-stream'],
+  };
+  for (const [name, [file, type]] of Object.entries(OCR_FILES)) {
+    const ok = fs.existsSync(file);
+    if (!ok) log.warn({ name }, 'OCR asset missing — screenshot auto-redaction will fall back to manual');
+    app.get(`/vendor/ocr/${OCR_VER}/${name}`, async (request, reply) => {
+      if (!ok) return reply.code(404).send('Не найдено');
+      reply.header('Cache-Control', 'public, max-age=31536000, immutable');
+      return reply.type(type).send(fs.createReadStream(file));
+    });
+  }
+  app.get('/vendor/ocr/version.json', async (request, reply) => {
+    reply.header('Cache-Control', 'no-cache');
+    return { version: OCR_VER, langs: ['rus', 'uzb'] };
+  });
   app.get('/healthz', { config: { rateLimit: false } }, async () => ({ ok: true }));
 
   // Маршруты

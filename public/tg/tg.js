@@ -723,6 +723,44 @@
         h('span', null, h('span', { class: 'chip__check', 'aria-hidden': 'true' }), mono(a.id, true), info.name));
     });
     const agentsBox = h('div', { class: 'chips', hidden: d.mode !== 'manual' }, agentChips);
+
+    // Скриншоты: закрашиваются на телефоне (автопоиск + ручная правка), уходит только копия
+    if (!Array.isArray(d.shots)) d.shots = [];
+    const Shots = window.Shots || null;
+    let shotBusy = false;
+    const shotInput = h('input', { type: 'file', accept: 'image/png,image/jpeg,image/webp,image/*', multiple: true, hidden: true });
+    const shotThumbs = h('div', { class: 'shots-thumbs', 'aria-label': 'Прикреплённые скриншоты' });
+    const shotBtn = h('button', { type: 'button', class: 'btn', on: { click: () => shotInput.click() } }, '📎 Прикрепить скриншот');
+    const renderShots = () => {
+      shotThumbs.replaceChildren(...d.shots.map((sh, i) => h('div', { class: 'shots-thumb' },
+        h('img', { src: sh.url, alt: `Скриншот ${i + 1}, данные закрашены` }),
+        h('button', { type: 'button', class: 'shots-x', 'aria-label': `Убрать скриншот ${i + 1}`, on: { click: () => { URL.revokeObjectURL(sh.url); d.shots.splice(i, 1); renderShots(); } } }, '×'))));
+      shotBtn.disabled = shotBusy || !Shots || d.shots.length >= (Shots ? Shots.MAX_COUNT : 0);
+      shotBtn.hidden = !Shots;
+    };
+    const addShots = async (files) => {
+      if (!Shots || !files.length) return;
+      const room = Shots.MAX_COUNT - d.shots.length;
+      if (room <= 0) { toast(`Не больше ${Shots.MAX_COUNT} скриншотов на задачу`, 'error'); return; }
+      shotBusy = true;
+      renderShots();
+      try {
+        for (const f of files.slice(0, room)) {
+          let r = null;
+          try { r = await Shots.edit(f); } catch (e) { toast('Скриншот не открылся: ' + e.message, 'error'); }
+          if (r) { d.shots.push(r); haptic.note('success'); }
+        }
+      } finally {
+        shotBusy = false;
+        renderShots();
+      }
+    };
+    shotInput.addEventListener('change', () => {
+      const files = Array.from(shotInput.files || []).filter((f) => Shots && Shots.isImage(f));
+      shotInput.value = '';
+      addShots(files);
+    });
+    renderShots();
     const depthHint = h('p', { class: 'hint' }, DEPTH_HINT[d.depth]);
 
     const s = h('section', null,
@@ -731,8 +769,10 @@
       h('div', { class: 'field' },
         h('label', { class: 'field__label', for: 'task-text' }, 'Что нужно сделать'),
         ta,
-        chip.el),
-      h('p', { class: 'hint', id: 'task-hint' }, 'Номера карт, телефоны и другие персональные данные заменяются метками ещё на телефоне. Исходные значения остаются только на этом устройстве.'),
+        chip.el,
+        h('div', { class: 'shots-row' }, shotBtn, shotInput),
+        shotThumbs),
+      h('p', { class: 'hint', id: 'task-hint' }, 'Номера карт, телефоны и другие персональные данные заменяются метками ещё на телефоне, а на скриншотах — закрашиваются. Исходные значения остаются только на этом устройстве.'),
       h('fieldset', null,
         h('legend', null, 'Состав агентов'),
         segmented('mode', [['auto', 'Авто'], ['manual', 'Выбрать агентов']], d.mode, (v) => { d.mode = v; agentsBox.hidden = v !== 'manual'; }),
@@ -753,6 +793,13 @@
       try { chip.show(lib.mask(ta.value, lib.newState()).found); } catch (_) { chip.error('Не удалось проверить текст на персональные данные'); }
     };
     let timer = null;
+    ta.addEventListener('paste', (e) => {
+      if (!Shots) return;
+      const files = Shots.filesFromClipboard(e);
+      if (!files.length) return;
+      e.preventDefault();
+      addShots(files);
+    });
     ta.addEventListener('input', () => {
       d.text = ta.value;
       clearTimeout(timer);
@@ -778,6 +825,7 @@
       let masked;
       try { masked = lib.mask(text, lib.newState()); } catch (_) { masked = null; }
       if (!masked || typeof masked.text !== 'string') return fail('Не удалось замаскировать текст — задача не отправлена.');
+      if (shotBusy) return fail('Дождитесь, пока скриншот будет закрашен и прикреплён.');
 
       haptic.tap('medium');
       busy = true;
@@ -786,12 +834,14 @@
       try {
         const body = { task: masked.text, mode: d.mode, depth: d.depth };
         if (d.mode === 'manual') body.agents = [...d.agents];
+        if (d.shots.length) body.images = d.shots.map((sh) => ({ mediaType: sh.mediaType, data: sh.data, redaction: sh.redaction }));
         const data = await api('POST', '/api/runs', body);
         const run = data && data.run;
         if (!run || run.id == null) throw new ApiError(500, 'internal', DEFAULT_ERR[500]);
         saveMask(run.id, masked.state);
         removeMask('pending');
-        S.draft = { text: '', mode: d.mode, depth: d.depth, agents: new Set(d.agents) };
+        d.shots.forEach((sh) => URL.revokeObjectURL(sh.url));
+        S.draft = { text: '', mode: d.mode, depth: d.depth, agents: new Set(d.agents), shots: [] };
         S.runs = null;
         if (ver('6.2')) { try { tg.disableClosingConfirmation(); } catch (_) { /* ignore */ } }
         haptic.note('success');

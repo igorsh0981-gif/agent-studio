@@ -239,6 +239,22 @@ const MIGRATIONS = [
   DELETE FROM settings WHERE key = 'defaultUserBudgetUsd';
   CREATE INDEX IF NOT EXISTS runs_user_status ON runs(user_id, status);
   `,
+  // 6 — скриншоты к задаче (уже закрашенные на устройстве пользователя)
+  `
+  CREATE TABLE run_images (
+    id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    idx INTEGER NOT NULL,
+    media_type TEXT NOT NULL,
+    width INTEGER NOT NULL,
+    height INTEGER NOT NULL,
+    bytes INTEGER NOT NULL,
+    data BLOB NOT NULL,
+    redaction TEXT,
+    created_at TEXT NOT NULL,
+    UNIQUE (run_id, idx)
+  );
+  `,
 ];
 
 function open(dataDir) {

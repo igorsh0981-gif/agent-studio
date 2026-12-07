@@ -3,6 +3,7 @@ const config = require('./config');
 
 // Модуль маскирования обязателен: без него сервер не запускается (fail-closed).
 const maskLib = require('../shared/mask.js');
+const { SERVER_IMAGE } = require('./images');
 if (!maskLib || typeof maskLib.mask !== 'function' || !maskLib.PROTECT_SOURCE) {
   throw new Error('shared/mask.js не загружен — отправка данных в Anthropic запрещена');
 }
@@ -54,7 +55,13 @@ function serverMask(text, context = []) {
 function maskBlocks(content, masker) {
   if (typeof content === 'string') return masker.maskText(content);
   if (Array.isArray(content)) {
-    return content.map((b) => (b && b.type === 'text' ? { ...b, text: masker.maskText(b.text) } : b));
+    return content.map((b) => {
+      if (b && b.type === 'text') return { ...b, text: masker.maskText(b.text) };
+      // Изображения уходят только те, что сервер сам собрал из закрашенных скриншотов прогона;
+      // любой другой нетекстовый блок — отказ (замаскировать его содержимое нечем).
+      if (b && b.type === 'image' && b[SERVER_IMAGE] === true) return b;
+      throw new Error(`Блок «${b && b.type}» нельзя отправить: маскирование поддерживает только текст и скриншоты прогона`);
+    });
   }
   return content;
 }

@@ -34,12 +34,35 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
     return { runs: rows.map((r) => orch.publicRun(r, false)) };
   });
 
-  app.post('/api/runs', { preHandler: [requireUser, noViewer], config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
+  // Тело больше обычного: до 4 закрашенных скриншотов в base64
+  app.post('/api/runs', { preHandler: [requireUser, noViewer], bodyLimit: 9 * 1024 * 1024, config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
-      const run = orch.create(request.user, request.body || {});
-      audit(request.user.id, 'run.created', run.id, { mode: run.mode, depth: run.depth }, request.clientIp);
+      const body = request.body || {};
+      const run = orch.create(request.user, body);
+      const details = { mode: run.mode, depth: run.depth };
+      if (Array.isArray(body.images) && body.images.length) {
+        // в журнал — только счётчики закраски, без самих изображений
+        details.images = body.images.map((im) => {
+          const r = (im && im.redaction) || {};
+          return { auto: Number(r.auto) | 0, manual: Number(r.manual) | 0, ocr: String(r.ocr || 'unknown').slice(0, 12) };
+        });
+      }
+      audit(request.user.id, 'run.created', run.id, details, request.clientIp);
       return { run: orch.publicRun(run) };
     } catch (e) { return handle(reply, e); }
+  });
+
+  // Закрашенный скриншот прогона — тем, кто может читать прогон
+  app.get('/api/runs/:id/images/:idx', { preHandler: requireUser }, async (request, reply) => {
+    const run = getRun(request.params.id);
+    if (!canRead(request.user, run)) return notFound(reply);
+    const idx = Number(request.params.idx);
+    const im = Number.isInteger(idx) && idx >= 1 && idx <= 10 ? orch.imageStore.one(run.id, idx) : null;
+    if (!im) return notFound(reply);
+    reply.header('Cache-Control', 'private, no-store');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Content-Disposition', `inline; filename="screenshot-${idx}.${im.mediaType === 'image/png' ? 'png' : 'jpg'}"`);
+    return reply.type(im.mediaType).send(Buffer.from(im.data));
   });
 
   app.get('/api/runs/:id', { preHandler: requireUser }, async (request, reply) => {
