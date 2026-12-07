@@ -60,6 +60,20 @@ describe('скриншоты: формат и метаданные', () => {
     assert.ok(c.data.subarray(c.data.length - 12).equals(iend));
   });
 
+  test('посторонние байты в сохраняемых блоках не проходят: раздутый gAMA, зарезервированные маркеры JPEG', () => {
+    assert.throws(() => cleanPng(png(20, 20, [chunk('gAMA', Buffer.alloc(400, 0x41))])), /повреждён/);
+    assert.throws(() => cleanPng(png(20, 20, [chunk('PLTE', Buffer.alloc(10))])), /повреждён/);
+    const c = cleanPng(png(20, 20, [chunk('gAMA', Buffer.from([0, 0, 0xb1, 0x8f])), chunk('sRGB', Buffer.from([0]))]));
+    assert.ok(c.data.includes(Buffer.from('gAMA')));
+    const sof = Buffer.from([8, 0, 32, 0, 32, 1, 1, 0x11, 0]);
+    const j = Buffer.concat([Buffer.from([0xff, 0xd8]), seg(0xfd, Buffer.from('ПИНФЛ 31234567890123', 'utf8')), seg(0xdc, Buffer.from([0, 32])),
+      seg(0xdb, Buffer.alloc(65, 1)), seg(0xc0, sof), seg(0xdd, Buffer.from([0, 4])), seg(0xc4, Buffer.alloc(20, 0)),
+      seg(0xda, Buffer.from([1, 1, 0, 0, 63, 0])), Buffer.from([0x12, 0xff, 0xd9])]);
+    const cj = cleanJpeg(j);
+    assert.ok(!cj.data.includes(Buffer.from('31234567890123')));
+    assert.ok(cj.data.includes(seg(0xdd, Buffer.from([0, 4]))), 'DRI сохранён');
+  });
+
   test('JPEG: APP и комментарии между сканами, миниатюра JFIF и хвост после EOI вырезаются', () => {
     const sof = Buffer.from([8, 0, 32, 0, 32, 1, 1, 0x11, 0]);
     const thumbJfif = seg(0xe0, Buffer.concat([Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01', 'latin1'), Buffer.from([2, 1]), Buffer.alloc(6, 0x77)]));

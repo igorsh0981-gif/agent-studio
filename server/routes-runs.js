@@ -42,7 +42,7 @@ async function runRoutes(app, { db, auth, orch, events, telegram, telegramCtx = 
   });
 
   // Вход проверяется до чтения тела (onRequest), чтобы большие тела не разбирались без сессии
-  app.post('/api/runs', { onRequest: requireUser, preHandler: [noViewer], bodyLimit: 9 * 1024 * 1024, config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
+  app.post('/api/runs', { onRequest: [requireUser, noViewer], bodyLimit: 9 * 1024 * 1024, config: { rateLimit: { max: 20, timeWindow: '1 minute' } } }, async (request, reply) => {
     try {
       const body = request.body || {};
       const run = orch.create(request.user, body);

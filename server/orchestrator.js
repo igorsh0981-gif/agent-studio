@@ -66,6 +66,7 @@ function createOrchestrator({ db, events, skills, log }) {
   /** Содержимое сообщения: скриншоты прогона (если есть и агенту они нужны) + текст. */
   function withImages(runId, text, agentId) {
     if (agentId && IMAGE_AGENTS_SKIP.has(agentId)) return text;
+    if (!getPolicy(db).enabled) return text; // администратор выключил скриншоты — и у начатых прогонов они больше не уходят
     const imgs = imageStore.blocks(runId);
     if (!imgs.length) return text;
     return [...imgs, { type: 'text', text: `${IMAGE_NOTE}\n\n${text}` }];

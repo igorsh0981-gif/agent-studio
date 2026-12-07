@@ -22,6 +22,15 @@ const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 // Блоки PNG, нужные для отображения. Текст (tEXt/iTXt/zTXt), eXIf, время, ICC-профиль (iCCP несёт
 // произвольное имя и сжатые данные) и прочие вспомогательные блоки вырезаем.
 const PNG_KEEP = new Set(['IHDR', 'PLTE', 'tRNS', 'gAMA', 'cHRM', 'sRGB', 'IDAT', 'IEND']);
+// Допустимая длина сохраняемых служебных блоков: в них нельзя пронести посторонние байты
+const PNG_LEN_OK = {
+  PLTE: (n) => n > 0 && n <= 768 && n % 3 === 0,
+  tRNS: (n) => n <= 256,
+  gAMA: (n) => n === 4,
+  cHRM: (n) => n === 32,
+  sRGB: (n) => n === 1,
+  IEND: (n) => n === 0,
+};
 
 function bad(msg) { return new HttpError(400, 'validation', msg); }
 
@@ -65,6 +74,7 @@ function cleanPng(buf) {
       throw bad('Скриншот повреждён');
     }
     if (type === 'IDAT') idat++;
+    if (PNG_LEN_OK[type] && !PNG_LEN_OK[type](len)) throw bad('Скриншот повреждён');
     if (PNG_KEEP.has(type)) parts.push(buf.subarray(pos, end));
     pos = end;
     if (type === 'IEND') { sawEnd = true; break; }
@@ -109,9 +119,11 @@ function cleanJpeg(buf) {
       height = buf.readUInt16BE(pos + 5);
       width = buf.readUInt16BE(pos + 7);
     }
-    const isApp = marker >= 0xe0 && marker <= 0xef;
-    const drop = marker === 0xfe || (isApp && !(marker === 0xe0 && isPlainJfif(buf, pos, len)));
-    if (!drop) parts.push(buf.subarray(pos, end));
+    // Сохраняем только то, что нужно для декодирования: SOFn, DHT, DAC, DQT, DRI, SOS и APP0 «JFIF»
+    // без миниатюры. APP-блоки, комментарии, зарезервированные и прочие маркеры вырезаются.
+    const keep = isSof || marker === 0xc4 || marker === 0xcc || marker === 0xdb || marker === 0xdd || marker === 0xda
+      || (marker === 0xe0 && isPlainJfif(buf, pos, len));
+    if (keep) parts.push(buf.subarray(pos, end));
     pos = end;
     if (marker === 0xda) { // SOS: сжатые данные скана до следующего маркера
       if (!width || !height) throw bad('Скриншот повреждён');

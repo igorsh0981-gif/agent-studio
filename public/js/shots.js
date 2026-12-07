@@ -24,7 +24,9 @@
   var PAD = 4;                   // запас вокруг найденного слова, px отправляемой копии
   var MIN_BOX = 6;
   var IDLE_MS = 120000;
-  var OCR_TIMEOUT_MS = 90000;
+  var LOAD_TIMEOUT_MS = 240000;  // первая загрузка движка и моделей (~10 МБ) на медленной сети
+  var OCR_TIMEOUT_MS = 90000;    // само распознавание
+  var gen = 0;                   // поколение: closeAll() отменяет открытые и ещё не открытые редакторы
   var MAX_PIXELS = 40e6;
   var editors = new Set(); // открытые редакторы — закрываются при выходе из аккаунта
 
@@ -78,20 +80,15 @@
     if (w) w.terminate().catch(function () {});
   }
 
-  /** Площадь пересечения к площади объединения: почти совпадающие закраски не дублируем. */
-  function iou(a, b) {
-    var x = Math.max(0, Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x));
-    var y = Math.max(0, Math.min(a.y + a.h, b.y + b.h) - Math.max(a.y, b.y));
-    var inter = x * y;
-    var uni = a.w * a.h + b.w * b.h - inter;
-    return uni > 0 ? inter / uni : 0;
-  }
   function inside(a, b) { return a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h; }
-  /** Добавить закраски, пропуская те, что уже закрыты включённой закраской или почти совпадают с ней. */
+  /**
+   * Добавить закраски, пропуская только те, что целиком лежат внутри уже включённой.
+   * Частичное совпадение — не дубль: закраска, выходящая за край соседней, закрывает то, что та не закрыла.
+   */
   function addUnique(boxes, list) {
     var added = [];
     list.forEach(function (b) {
-      var dup = boxes.concat(added).some(function (o) { return o.on && (inside(b, o) || iou(b, o) > 0.7); });
+      var dup = boxes.concat(added).some(function (o) { return o.on && inside(b, o); });
       if (!dup) added.push(b);
     });
     added.forEach(function (b) { boxes.push(b); });
@@ -109,12 +106,13 @@
   }
 
   // Цифры, которые OCR часто путает с буквами, — только внутри «цифровых» слов (длина не меняется)
-  var DIGIT_LIKE = { 'O': '0', 'o': '0', 'О': '0', 'о': '0', 'D': '0', 'I': '1', 'l': '1', '|': '1', 'З': '3', 'з': '3' };
+  // Распознанный текст разбирается и как есть, и с заменой: серии документов («AD1234567») не портятся.
+  var DIGIT_LIKE = { 'O': '0', 'o': '0', 'О': '0', 'о': '0', 'I': '1', 'l': '1', '|': '1', 'З': '3', 'з': '3' };
   function normWord(t) {
     var digits = (t.match(/\d/g) || []).length;
     var alnum = (t.match(/[0-9A-Za-zА-Яа-яЁё|]/g) || []).length;
     if (digits < 2 || digits * 2 < alnum) return t;
-    return t.replace(/[OoОоDIl|Зз]/g, function (ch) { return DIGIT_LIKE[ch]; });
+    return t.replace(/[OoОоIl|Зз]/g, function (ch) { return DIGIT_LIKE[ch]; });
   }
   var CURRENCY_RE = /(сум|so['ʻ‘’`]?m|uzs|usd|eur|rub|руб|\$|€|₽|сўм)/i;
   var DOB_RE = /(рожд|tug['ʻ‘’`]?il|birth|д\.?\s?р\.)/i;
@@ -127,8 +125,10 @@
     (blocks || []).forEach(function (b, bi) {
       (b.paragraphs || []).forEach(function (p, pi) {
         (p.lines || []).forEach(function (ln) {
-          var ws = (ln.words || []).map(function (w) { return { t: normWord(String(w.text || '').trim()), bb: w.bbox }; })
-            .filter(function (w) { return w.t && w.bb; });
+          var ws = (ln.words || []).map(function (w) {
+            var raw = String(w.text || '').trim();
+            return { raw: raw, t: normWord(raw), bb: w.bbox };
+          }).filter(function (w) { return w.t && w.bb; });
           if (ws.length) lines.push({ words: ws, para: bi + ':' + pi });
         });
       });
@@ -142,8 +142,9 @@
       });
       if (r) boxes.push({ x: r.x0 * k - PAD, y: r.y0 * k - PAD, w: (r.x1 - r.x0) * k + 2 * PAD, h: (r.y1 - r.y0) * k + 2 * PAD, auto: auto !== false, on: true, type: type });
     }
-    // Текст из группы строк: сep — разделитель строк; в строке большой разрыв → « | » (ячейки таблицы)
-    function run(group, sep) {
+    // Текст из группы строк: sep — разделитель строк; cells — большой разрыв в строке → « | »
+    // (ячейки таблицы не склеиваются); key — 't' (с заменой похожих на цифры букв) или 'raw'
+    function run(group, sep, cells, key) {
       var text = '';
       var words = [];
       group.forEach(function (ln, li) {
@@ -152,10 +153,10 @@
         ln.words.forEach(function (w, wi) {
           if (text) {
             var gap = wi ? w.bb.x0 - ln.words[wi - 1].bb.x1 : 0;
-            text += wi === 0 ? sep : (gap > Math.max(h * 1.5, 24) ? ' | ' : ' ');
+            text += wi === 0 ? sep : (cells && gap > Math.max(h * 1.5, 24) ? ' | ' : ' ');
           }
           var st = text.length;
-          text += w.t;
+          text += w[key];
           words.push({ st: st, en: text.length, li: li, w: w });
         });
       });
@@ -169,11 +170,18 @@
         Object.keys(perLine).forEach(function (li) { boxOf(perLine[li], sp.type); });
       });
     }
-    // 1) каждая строка отдельно (ячейки разделены); 2) абзац целиком (ФИО и номера на двух строках)
-    lines.forEach(function (ln) { run([ln], '\n'); });
+    // Каждый проход ищет то, что другой может пропустить; лишняя закраска лучше пропуска.
+    //  1) строка: с ячейками (« | » на больших разрывах) и без них («CVV ……… 123» в правой колонке);
+    //  2) абзац целиком (ФИО и номера на двух строках); всё — по тексту как есть и с заменой букв на цифры
+    function both(group, sep, cells) {
+      run(group, sep, cells, 't');
+      var differs = group.some(function (ln) { return ln.words.some(function (w) { return w.raw !== w.t; }); });
+      if (differs) run(group, sep, cells, 'raw');
+    }
+    lines.forEach(function (ln) { both([ln], '\n', true); both([ln], '\n', false); });
     var paras = {};
     lines.forEach(function (ln) { (paras[ln.para] = paras[ln.para] || []).push(ln); });
-    Object.keys(paras).forEach(function (key) { if (paras[key].length > 1) run(paras[key], ' '); });
+    Object.keys(paras).forEach(function (key) { if (paras[key].length > 1) both(paras[key], ' ', false); });
     // 3) страховка: длинные цифровые последовательности (≥ 7 цифр подряд через пробелы/точки/дефисы),
     //    кроме сумм рядом с валютой; машиночитаемые строки паспорта (<<); даты рядом с «рождения»
     lines.forEach(function (ln) {
@@ -181,17 +189,33 @@
       if (/<</.test(line)) { boxOf(ln.words, 'ПАСПОРТ'); return; }
       var dob = DOB_RE.test(line);
       var runW = [];
+      var DATE_RE = /^\d{1,2}[./-]\d{1,2}[./-]\d{2,4}[,.;:]?$/;
+      var judge = function (list) {
+        if (!list.length) return;
+        var txt = list.map(function (w) { return w.t; }).join(' ');
+        var digits = (txt.match(/\d/g) || []).length;
+        var money = CURRENCY_RE.test(line) && /^\d{1,3}([ \u00a0]\d{3})*([.,]\d{1,2})?[,.;:]?$/.test(txt);
+        if (digits >= 7 && !money) boxOf(list, 'НОМЕР');
+      };
       var flush = function () {
         if (!runW.length) return;
-        var txt = runW.map(function (w) { return w.t; }).join(' ');
-        var digits = (txt.match(/\d/g) || []).length;
-        var isDate = /\b\d{1,2}[./-]\d{1,2}[./-]\d{2,4}\b/.test(txt);
-        var money = CURRENCY_RE.test(line) && /^\d{1,3}([ \u00a0]\d{3})*([.,]\d{1,2})?$/.test(txt);
-        if ((digits >= 7 && !money && !isDate) || (dob && isDate)) boxOf(runW, isDate ? 'ДАТА' : 'НОМЕР');
+        var dates = runW.filter(function (w) { return DATE_RE.test(w.t); });
+        if (dates.length && dob) {
+          boxOf(runW, 'ДАТА');
+        } else if (dates.length) {
+          // дата рядом с номером («AD1234567 01.01.2030») не отменяет номер: оцениваем куски между датами
+          var part = [];
+          runW.forEach(function (w) {
+            if (DATE_RE.test(w.t)) { judge(part); part = []; } else part.push(w);
+          });
+          judge(part);
+        } else {
+          judge(runW);
+        }
         runW = [];
       };
       ln.words.forEach(function (w) {
-        if (/^[+(]?[\d*•·.\-/()]*\d[\d*•·.\-/()]*[,.;:]?$/.test(w.t) || (/\d{5,}/.test(w.t) && /^[A-ZА-Я]{0,3}\d+$/i.test(w.t))
+        if (/^[+(]?[\d*•·.\-/()]*\d[\d*•·.\-/()]*[,.;:]?$/.test(w.t) || (/\d{5,}/.test(w.t) && /^[A-ZА-Я]{0,3}\d+[,.;:)]?$/i.test(w.t))
           || (/^[A-Z0-9<]{9,}$/.test(w.t) && (w.t.match(/\d/g) || []).length >= 7)) runW.push(w); // и вторая строка MRZ без «<<»
         else flush();
       });
@@ -220,6 +244,38 @@
     var out = [];
     for (var i = 0; i < list.length; i++) if (isImage(list[i])) out.push(list[i]);
     return out;
+  }
+
+  /** Размер по заголовку PNG/JPEG до декодирования: огромную картинку не разворачиваем в память. */
+  function peekSize(file) {
+    if (!file.slice || !window.FileReader) return Promise.resolve(null);
+    return new Promise(function (resolve) {
+      var fr = new FileReader();
+      fr.onerror = function () { resolve(null); };
+      fr.onload = function () {
+        var b = new Uint8Array(fr.result);
+        var u32 = function (i) { return ((b[i] << 24) >>> 0) + (b[i + 1] << 16) + (b[i + 2] << 8) + b[i + 3]; };
+        if (b.length > 24 && b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) {
+          resolve({ w: u32(16), h: u32(20) });
+          return;
+        }
+        if (b.length > 4 && b[0] === 0xff && b[1] === 0xd8) {
+          var i = 2;
+          while (i + 9 < b.length && b[i] === 0xff) {
+            var m = b[i + 1];
+            var len = (b[i + 2] << 8) + b[i + 3];
+            if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) {
+              resolve({ w: (b[i + 7] << 8) + b[i + 8], h: (b[i + 5] << 8) + b[i + 6] });
+              return;
+            }
+            if (m === 0xda || len < 2) break;
+            i += 2 + len;
+          }
+        }
+        resolve(null);
+      };
+      fr.readAsArrayBuffer(file.slice(0, 256 * 1024));
+    });
   }
 
   function decode(file) {
@@ -294,12 +350,20 @@
 
   function edit(file) {
     if (!isImage(file)) return Promise.reject(new Error('Это не изображение'));
+    var myGen = gen;
     var pol = null;
     return policy().then(function (p) {
       pol = p;
       if (!p.enabled) throw new Error('скриншоты к задачам отключены администратором');
+      return peekSize(file);
+    }).then(function (sz) {
+      if (sz && sz.w * sz.h > MAX_PIXELS) throw new Error('изображение больше 40 мегапикселей');
       return decode(file);
     }).then(function (src) {
+      if (myGen !== gen) { // пока файл открывался, сессия закончилась
+        if (src.close) try { src.close(); } catch (e) { /* ImageBitmap */ }
+        return null;
+      }
       if (src.width * src.height > MAX_PIXELS) {
         if (src.close) try { src.close(); } catch (e) { /* ImageBitmap */ }
         throw new Error('изображение больше 40 мегапикселей');
@@ -311,6 +375,9 @@
       var kOcr = work.width / forOcr.width; // координаты распознавания → координаты отправляемой копии
       if (src.close) try { src.close(); } catch (e) { /* ImageBitmap */ }
       return openEditor(work, forOcr, kOcr, !!pol.requireOcr);
+    }, function (err) {
+      if (myGen !== gen) return null;
+      throw err;
     });
   }
 
@@ -333,6 +400,8 @@
       var zoomBtn = el('button', { type: 'button', class: 'shots-btn', 'data-a': 'zoom', 'aria-pressed': 'false', text: '🔍 Увеличить' });
       var moveBtn = el('button', { type: 'button', class: 'shots-btn', 'data-a': 'move', 'aria-pressed': 'false', text: '✋ Двигать' });
       moveBtn.hidden = true;
+      var retryBtn = el('button', { type: 'button', class: 'shots-btn', 'data-a': 'retry', text: '⟳ Повторить автопоиск' });
+      retryBtn.hidden = true;
       var help = el('span', { class: 'shots-help', text: 'Проведите по области — закрасится. Нажмите на закраску — снимется.' });
       var check = el('input', { type: 'checkbox', id: 'shots-confirm' });
       check.disabled = true;
@@ -343,7 +412,7 @@
       var panel = el('div', { class: 'shots-panel' }, [
         el('header', { class: 'shots-head' }, [title, status]),
         stage,
-        el('div', { class: 'shots-tools' }, [undoBtn, allBtn, zoomBtn, moveBtn, help]),
+        el('div', { class: 'shots-tools' }, [retryBtn, undoBtn, allBtn, zoomBtn, moveBtn, help]),
         confirmRow,
         el('footer', { class: 'shots-foot' }, [cancelBtn, okBtn]),
       ]);
@@ -401,9 +470,9 @@
         var on = boxes.filter(function (b) { return b.on; });
         return { auto: on.filter(function (b) { return b.auto; }).length, manual: on.filter(function (b) { return !b.auto; }).length };
       }
-      function summary() {
+      function summary(list) {
         var byType = {};
-        boxes.forEach(function (b) { if (b.auto) byType[b.type] = (byType[b.type] || 0) + 1; });
+        list.forEach(function (b) { if (b.auto) byType[b.type] = (byType[b.type] || 0) + 1; });
         return Object.keys(byType).map(function (t) { return (TYPE_LABEL[t] || t) + ' — ' + byType[t]; }).join(', ');
       }
       function setStatus(text) { status.textContent = text; }
@@ -537,11 +606,30 @@
         if (m.status === 'recognizing text') setStatus('Ищу персональные данные на скриншоте… ' + (pct != null ? pct + '%' : ''));
         else if (/load|initializ/.test(m.status || '')) setStatus('Загружаю распознавание текста (первый раз — несколько мегабайт)… ' + (pct != null ? pct + '%' : ''));
       };
-      var ocrTimer = setTimeout(function () { killWorker(); failOcr(new Error('timeout')); }, OCR_TIMEOUT_MS);
-      getWorker()
-        .then(function (w) { return w.recognize(forOcr, {}, { blocks: true, text: false }); })
-        .then(function (r) { applyOcr(r && r.data && r.data.blocks); }, failOcr)
-        .then(releaseLater, releaseLater);
+      var ocrTimer = null;
+      var attempt = 0;
+      function startOcr() {
+        var my = ++attempt;
+        ocrState = 'running';
+        retryBtn.hidden = true;
+        check.disabled = true;
+        syncOk();
+        setStatus('Готовлю распознавание текста…');
+        var timedOut = function () { if (my === attempt) { killWorker(); failOcr(new Error('timeout')); } };
+        clearTimeout(ocrTimer);
+        ocrTimer = setTimeout(timedOut, ocr.worker ? OCR_TIMEOUT_MS : LOAD_TIMEOUT_MS);
+        getWorker()
+          .then(function (w) {
+            if (my !== attempt || done) return null;
+            clearTimeout(ocrTimer); // движок загружен — дальше отсчёт только на распознавание
+            ocrTimer = setTimeout(timedOut, OCR_TIMEOUT_MS);
+            return w.recognize(forOcr, {}, { blocks: true, text: false });
+          })
+          .then(function (r) { if (my === attempt && r) applyOcr(r.data && r.data.blocks); }, function (e) { if (my === attempt) failOcr(e); })
+          .then(releaseLater, releaseLater);
+      }
+      retryBtn.addEventListener('click', startOcr);
+      startOcr();
       function applyOcr(blocks) {
         if (done || ocrState !== 'running') return;
         clearTimeout(ocrTimer);
@@ -549,11 +637,12 @@
           (ln.words || []).forEach(function (w) { if (w.bbox && String(w.text || '').trim()) words.push(w.bbox); });
         }); }); });
         allBtn.disabled = !words.length;
-        var found = addUnique(boxes, findBoxes(blocks, kOcr));
+        var found = findBoxes(blocks, kOcr);
+        addUnique(boxes, found);
         ocrState = 'ok';
         check.disabled = false;
         setStatus(found.length
-          ? 'Закрашено автоматически: ' + summary() + '. Проверьте скриншот и закрасьте то, что пропущено (лица, подписи, QR-коды, суммы — по необходимости).'
+          ? 'Закрашено автоматически: ' + summary(found) + '. Проверьте скриншот и закрасьте то, что пропущено (лица, подписи, QR-коды, суммы — по необходимости).'
           : 'Автоматически ничего не найдено. Проверьте скриншот и закрасьте персональные данные сами.');
         syncOk();
         draw();
@@ -561,9 +650,10 @@
       function failOcr(err) {
         if (done || ocrState !== 'running') return;
         clearTimeout(ocrTimer);
-        ocrState = /загрузить|недоступен|Failed|fetch|network/i.test(String(err && err.message)) ? 'unavailable' : 'failed';
+        ocrState = /загрузить|недоступен|Failed|fetch|network|timeout/i.test(String(err && err.message)) ? 'unavailable' : 'failed';
+        retryBtn.hidden = false;
         if (requireOcr) {
-          setStatus('Автопоиск не сработал на этом устройстве, а в студии разрешены только скриншоты после автопоиска. Попробуйте ещё раз или с другого устройства.');
+          setStatus('Автопоиск не сработал (медленная сеть или устройство). В студии разрешены только скриншоты после автопоиска — нажмите «Повторить автопоиск».');
         } else {
           check.disabled = false;
           setStatus('Автопоиск недоступен на этом устройстве — закрасьте персональные данные вручную.');
@@ -603,11 +693,17 @@
   }
 
   /** Закрыть открытые редакторы (выход из аккаунта, истекшая сессия): исходный скриншот не остаётся на экране. */
-  function closeAll() { Array.from(editors).forEach(function (e) { e.close(); }); }
+  function closeAll() {
+    gen++;
+    Array.from(editors).forEach(function (e) { e.close(); });
+  }
+  /** Поколение редакторов: вызывающий код прерывает цикл прикрепления, если оно сменилось. */
+  function generation() { return gen; }
 
   window.Shots = Object.freeze({
     MAX_COUNT: MAX_COUNT,
     closeAll: closeAll,
+    generation: generation,
     _addUnique: addUnique,
     policy: policy,
     edit: edit,

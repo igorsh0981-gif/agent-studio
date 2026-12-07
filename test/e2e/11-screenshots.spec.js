@@ -164,6 +164,28 @@ test.describe('Скриншоты к задаче', () => {
     expect(errors).toEqual([]);
   });
 
+  test('выход в другой вкладке во время проверки: редактор закрыт, следующий файл не открывается', async ({ page, browser }) => {
+    test.setTimeout(120_000);
+    const shot = await makeScreenshot(browser);
+    await loginInPage(page, ADMIN);
+    await page.locator('#shot-input').setInputFiles([
+      { name: 'a.png', mimeType: 'image/png', buffer: shot.png },
+      { name: 'b.png', mimeType: 'image/png', buffer: shot.png },
+    ]);
+    const dlg = page.getByRole('dialog', { name: 'Закрасьте персональные данные' });
+    await expect(dlg).toBeVisible();
+    const other = await page.context().newPage();
+    await other.goto('/#profile');
+    await other.getByRole('button', { name: 'Выйти', exact: true }).click();
+    await expect(other).toHaveURL(/#login/);
+    await expect(page).toHaveURL(/#login/);
+    await expect(dlg).toHaveCount(0);
+    await page.waitForTimeout(1500); // второй файл не должен открыться поверх экрана входа
+    await expect(dlg).toHaveCount(0);
+    expect(await page.evaluate(() => document.querySelector('#root').inert)).toBe(false);
+    await other.close();
+  });
+
   test('администратор выключил скриншоты — скрепки нет, сервер отклоняет; включил — снова есть', async ({ page, playwright }) => {
     const admin = await adminApi(playwright);
     const base = (await admin.get('/api/admin/settings')).json;

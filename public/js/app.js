@@ -93,8 +93,20 @@ const ctx = {
     setCsrf(null);
     toast('Вы вышли из студии.', 'info');
     go('#login', { replace: true });
+    // другие вкладки студии в этом браузере тоже закрывают окна и забывают скриншоты и маски
+    try { localStorage.setItem('as-logout', String(Date.now())); } catch { /* приватный режим */ }
   },
 };
+
+window.addEventListener('storage', (e) => {
+  if (e.key !== 'as-logout' || !store.user) return;
+  closeOverlays();
+  forgetSensitive();
+  setUser(null);
+  setCsrf(null);
+  toast('Вы вышли из студии в другой вкладке.', 'info');
+  go('#login', { replace: true });
+});
 
 async function loadAgents() {
   try {

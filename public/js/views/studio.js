@@ -537,11 +537,13 @@ async function addShots(files) {
   if (files.length > room) toast(`Возьму первые ${room} — больше ${window.Shots.MAX_COUNT} скриншотов приложить нельзя.`, 'warn');
   S.shotBusy = true;
   renderDock(false);
+  const epoch = window.Shots.generation(); // сменится при выходе — оставшиеся файлы не открываем
   try {
     for (const f of files.slice(0, room)) {
+      if (window.Shots.generation() !== epoch) return;
       let r = null;
       try { r = await window.Shots.edit(f); } catch (e) { toast('Скриншот не открылся: ' + e.message, 'error'); }
-      if (!root) { if (r) URL.revokeObjectURL(r.url); return; }
+      if (!root || window.Shots.generation() !== epoch) { if (r) URL.revokeObjectURL(r.url); return; }
       if (r) S.shots.push(r);
     }
   } finally {

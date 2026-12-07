@@ -382,6 +382,7 @@
     } catch (e) {
       if (e.status === 401 || (e.status === 403 && e.code === 'csrf')) {
         if (await reauth()) return request(method, path, body);
+        forgetShots(); // сессию не вернуть: исходный скриншот в редакторе и прикреплённые не остаются
         throw new ApiError(401, 'unauthorized', DEFAULT_ERR[401]);
       }
       throw e;
@@ -488,12 +489,13 @@
 
   // ───────────────────────── экран: блокировки ─────────────────────────
 
-  /** Сессия закончилась: редактор закрыт, прикреплённые скриншоты забыты. */
+  /** Сессия закончилась: редактор закрыт, прикреплённые скриншоты забыты (и с экрана тоже). */
   function forgetShots() {
     if (window.Shots) window.Shots.closeAll();
     const list = (S.draft && S.draft.shots) || [];
     list.forEach((sh) => URL.revokeObjectURL(sh.url));
     if (S.draft) S.draft.shots = [];
+    document.querySelectorAll('.shots-thumbs').forEach((n) => n.replaceChildren());
   }
 
   function screenBlocked(kind, message) {
@@ -755,11 +757,13 @@
       if (room <= 0) { toast(`Не больше ${Shots.MAX_COUNT} скриншотов на задачу`, 'error'); return; }
       shotBusy = true;
       renderShots();
+      const epoch = Shots.generation(); // сменится, когда сессия закончится, — оставшиеся файлы не открываем
       try {
         for (const f of files.slice(0, room)) {
+          if (Shots.generation() !== epoch) break;
           let r = null;
           try { r = await Shots.edit(f); } catch (e) { toast('Скриншот не открылся: ' + e.message, 'error'); }
-          if (r && S.draft !== d) { URL.revokeObjectURL(r.url); r = null; } // черновик уже сброшен (выход, отправка)
+          if (r && (S.draft !== d || Shots.generation() !== epoch)) { URL.revokeObjectURL(r.url); r = null; break; }
           if (r) { d.shots.push(r); haptic.note('success'); }
         }
       } finally {
